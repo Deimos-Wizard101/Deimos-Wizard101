@@ -283,7 +283,7 @@ async def parse_command(clients: List[Client], command_str: str):
                     # Clicks at a specified screen XY
                     async def command_parser_click_mouse_handler(client):
                         async with client.mouse_handler:
-                            await client.mouse_handler.click(int(split_command[2], int(split_command[3])))
+                            await client.mouse_handler.click(int(split_command[2]), int(split_command[3]))
                         
                     await asyncio.gather(*[command_parser_click_mouse_handler(client) for client in clients])
 

@@ -147,6 +147,8 @@ def apply_theme(ctx, theme: dict):
     ctx.stroke_color = sc
     ctx.btn_color_hex = bc
     ctx.theme = "dark" if is_dark else "light"
+    if getattr(ctx, 'bot_highlighter', None):
+        ctx.bot_highlighter.rehighlight()
     ctx.btn_style = styles["btn_style"]
     ctx.icon_btn_style = styles["icon_btn_style"]
 

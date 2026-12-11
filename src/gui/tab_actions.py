@@ -109,7 +109,14 @@ def build_bot_tab(ctx):
 
     editor = QTextEdit()
     ctx.widget_tags['bot_creator'] = editor
+    from src.gui.bot_highlighter import BotHighlighter, attach_error_checker
+    ctx.bot_highlighter = BotHighlighter(editor.document(), ctx)
     layout.addWidget(editor, 1)
+
+    bot_status = QLabel()
+    bot_status.setWordWrap(True)
+    attach_error_checker(editor, bot_status)
+    layout.addWidget(bot_status)
 
     btn_row = QHBoxLayout()
 

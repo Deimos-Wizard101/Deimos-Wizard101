@@ -230,7 +230,9 @@ class Tokenizer:
 
         def err(message: str, column_start: int):
             indent_start = " " * column_start
-            raise TokenizerError(f"{message}\n{l}\n{indent_start}^\nLine: {line_num} | Column: {column_start+1}")
+            e = TokenizerError(f"{message}\n{l}\n{indent_start}^\nLine: {line_num} | Column: {column_start+1}")
+            e.line_info = LineInfo(line_num, column_start+1, column_start+2)
+            raise e
 
         while i < len(l):
             c = l[i]
@@ -250,6 +252,8 @@ class Tokenizer:
                         if i + 1 < len(l) and l[i + 1] == "&":
                             put_simple(TokenKind.logical_and, "&&")
                             i += 2
+                        else:
+                            err("Expected '&&'", i)
                     case ":":
                         put_simple(TokenKind.colon, c)
                         i += 1
@@ -634,7 +638,9 @@ class Tokenizer:
                 continue
             result.extend(toks)
         if self._in_multiline_string:
-            raise TokenizerError(f"Unclosed multiline string: {self._multiline_buffer} {self._multiline_start_line_info}")
+            e = TokenizerError(f"Unclosed multiline string: {self._multiline_buffer} {self._multiline_start_line_info}")
+            e.line_info = self._multiline_start_line_info
+            raise e
         return result
 
 

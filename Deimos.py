@@ -3279,7 +3279,7 @@ async def main():
                                         command_tokens = tokenize(command_str)
                                         if (
                                             command_tokens
-                                            and command_tokens[0].lower
+                                            and command_tokens[0].lower()
                                             in web_commands_strs
                                         ):
                                             web_commands = read_webpage(

@@ -27,7 +27,9 @@ class Parser:
         err_msg += f"\n{render_tokens(line_toks)}"
         arrow_indent = " " * (line_info.column - 1)
         err_msg += f"\n{arrow_indent}^"
-        raise ParserError(f"{err_msg}\nLine: {line_info.line}")
+        e = ParserError(f"{err_msg}\nLine: {line_info.line}")
+        e.line_info = line_info  # lets the editor point at the error
+        raise e
 
     def err(self, token: Token, msg: str):
         self.err_manual(token.line_info, msg)
