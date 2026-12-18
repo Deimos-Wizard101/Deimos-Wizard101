@@ -35,41 +35,42 @@ from .adventure_party_entry_info import DynamicAdventurePartyEntryInfo
 
 
 class AdventurePartyInfo(PropertyClass):
+    WIZ_TYPE = "AdventurePartyInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def adventure_party_gid(self) -> int:
-        return await self.read_value_from_offset(0x48, Primitive.uint64)
+        return await self.read_value_from_member("m_adventurePartyGID", Primitive.uint64)
 
     async def adventure_party_name(self) -> int:
-        return await self.read_value_from_offset(0x50, Primitive.uint32)
+        return await self.read_value_from_member("m_adventurePartyName", Primitive.uint32)
 
     async def adventure_party_name_locale(self) -> int:
-        return await self.read_value_from_offset(0x54, Primitive.uint32)
+        return await self.read_value_from_member("m_adventurePartyNameLocale", Primitive.uint32)
 
     async def creation_date(self) -> int:
-        return await self.read_value_from_offset(0x58, Primitive.uint32)
+        return await self.read_value_from_member("m_creationDate", Primitive.uint32)
 
     async def owner_gid(self) -> int:
-        return await self.read_value_from_offset(0x60, Primitive.uint64)
+        return await self.read_value_from_member("m_ownerGID", Primitive.uint64)
 
     async def owner_name(self) -> str:
-        return await self.read_string_from_offset(0x68)
+        return await self.read_string_from_offset(self._member_offset("m_ownerName"))
 
     async def purpose_type(self) -> int:
-        return await self.read_value_from_offset(0x88, Primitive.uint32)
+        return await self.read_value_from_member("m_purposeType", Primitive.uint32)
 
     async def purpose_world_id(self) -> int:
-        return await self.read_value_from_offset(0x8C, Primitive.uint32)
+        return await self.read_value_from_member("m_purposeWorldID", Primitive.uint32)
 
     async def flags(self) -> int:
-        return await self.read_value_from_offset(0x90, Primitive.uint32)
+        return await self.read_value_from_member("m_flags", Primitive.uint32)
 
     async def equipped_house_instance_gid(self) -> int:
-        return await self.read_value_from_offset(0x98, Primitive.uint64)
+        return await self.read_value_from_member("m_equippedHouseInstanceGID", Primitive.uint64)
 
     async def equipped_interior_instance_gid(self) -> int:
-        return await self.read_value_from_offset(0xA0, Primitive.uint64)
+        return await self.read_value_from_member("m_equippedInteriorInstanceGID", Primitive.uint64)
 
     async def adventure_party_member_list(self) -> List[DynamicAdventurePartyEntryInfo]:
         result = []
@@ -81,10 +82,10 @@ class AdventurePartyInfo(PropertyClass):
         return await self.read_value_from_offset(0xB0, Primitive.uint64)
 
     async def rename_cooldown_time(self) -> int:
-        return await self.read_value_from_offset(0xC8, Primitive.uint32)
+        return await self.read_value_from_member("m_renameCooldownTime", Primitive.uint32)
 
     async def new_owner_time(self) -> int:
-        return await self.read_value_from_offset(0xCC, Primitive.uint32)
+        return await self.read_value_from_member("m_newOwnerTime", Primitive.uint32)
 
 
 class DynamicAdventurePartyInfo(DynamicMemoryObject, AdventurePartyInfo):

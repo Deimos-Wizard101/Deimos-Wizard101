@@ -1,6 +1,8 @@
 import asyncio
 from typing import List, Optional, Union
 
+from loguru import logger
+
 import wizwalker
 
 
@@ -19,6 +21,22 @@ class CombatCard:
         self.combat_handler = combat_handler
 
         self._spell_window = spell_window
+
+    async def _wait_cards_below(
+        self, cards_len_before: int, *, timeout: float = 10.0
+    ):
+        """Wait until the hand drops below `cards_len_before` (the cast/discard
+        registered). Bounded: a click that didn't land must not hang combat
+        forever — on timeout we log and return so the round can continue."""
+        deadline = asyncio.get_event_loop().time() + timeout
+        while len(await self.combat_handler.get_cards()) > cards_len_before:
+            if asyncio.get_event_loop().time() > deadline:
+                logger.warning(
+                    "card cast/discard: hand size didn't drop within "
+                    f"{timeout}s — the click likely didn't register; continuing"
+                )
+                return
+            await asyncio.sleep(0.1)
 
     # TODO: add checks before casting
     async def cast(
@@ -61,8 +79,7 @@ class CombatCard:
             )
 
             # wait until card number goes down
-            while len(await self.combat_handler.get_cards()) > cards_len_before:
-                await asyncio.sleep(0.1)
+            await self._wait_cards_below(cards_len_before)
 
             # wiz can't keep up with how fast we can cast
             if sleep_time is not None:
@@ -123,8 +140,7 @@ class CombatCard:
         )
 
         # wait until card number goes down
-        while len(await self.combat_handler.get_cards()) > cards_len_before:
-            await asyncio.sleep(0.1)
+        await self._wait_cards_below(cards_len_before)
 
         if sleep_time is not None:
             await asyncio.sleep(sleep_time)

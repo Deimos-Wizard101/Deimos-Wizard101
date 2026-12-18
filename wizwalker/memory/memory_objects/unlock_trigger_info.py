@@ -25,32 +25,33 @@ from .enums import UnlockTriggerState
 
 
 class UnlockTriggerInfo(PropertyClass):
+    WIZ_TYPE = "UnlockTriggerInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def unlock_trigger_template_id(self) -> int:
-        return await self.read_value_from_offset(0x48, Primitive.uint32)
+        return await self.read_value_from_member("m_unlockTriggerTemplateID", Primitive.uint32)
 
     async def state(self) -> UnlockTriggerState:
         return await self.read_enum(0x4C, UnlockTriggerState)
 
     async def reagent_count_1(self) -> int:
-        return await self.read_value_from_offset(0x50, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount1", Primitive.uint32)
 
     async def reagent_count_2(self) -> int:
-        return await self.read_value_from_offset(0x54, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount2", Primitive.uint32)
 
     async def reagent_count_3(self) -> int:
-        return await self.read_value_from_offset(0x58, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount3", Primitive.uint32)
 
     async def reagent_count_4(self) -> int:
-        return await self.read_value_from_offset(0x5C, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount4", Primitive.uint32)
 
     async def reagent_count_5(self) -> int:
-        return await self.read_value_from_offset(0x60, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount5", Primitive.uint32)
 
     async def reagent_count_6(self) -> int:
-        return await self.read_value_from_offset(0x64, Primitive.uint32)
+        return await self.read_value_from_member("m_reagentCount6", Primitive.uint32)
 
     async def reagent_count_by_index(self, index: int) -> int:
         """Read reagent count by index (0-5), matching FUN_141462230 (r792258)."""

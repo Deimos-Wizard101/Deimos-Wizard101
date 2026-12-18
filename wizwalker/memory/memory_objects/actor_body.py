@@ -9,6 +9,7 @@ class ActorBody(PropertyClass):
     """
     Base class for ActorBody
     """
+    WIZ_TYPE = "ActorBody"
 
     async def read_base_address(self) -> int:
         raise NotImplementedError()
@@ -53,7 +54,7 @@ class ActorBody(PropertyClass):
         Returns:
             Float representing pitch
         """
-        return await self.read_value_from_offset(100, Primitive.float32)
+        return await self.read_value_from_member("m_pitch", Primitive.float32)
 
     async def write_pitch(self, pitch: float):
         """
@@ -62,7 +63,7 @@ class ActorBody(PropertyClass):
         Args:
             pitch: The pitch to write
         """
-        await self.write_value_to_offset(100, pitch, Primitive.float32)
+        await self.write_value_to_member("m_pitch", pitch, Primitive.float32)
 
     async def roll(self) -> float:
         """
@@ -71,7 +72,7 @@ class ActorBody(PropertyClass):
         Returns:
             Float representing roll
         """
-        return await self.read_value_from_offset(104, Primitive.float32)
+        return await self.read_value_from_member("m_roll", Primitive.float32)
 
     async def write_roll(self, roll: float):
         """
@@ -80,7 +81,7 @@ class ActorBody(PropertyClass):
         Args:
             roll: The roll to write
         """
-        await self.write_value_to_offset(104, roll, Primitive.float32)
+        await self.write_value_to_member("m_roll", roll, Primitive.float32)
 
     async def yaw(self) -> float:
         """
@@ -89,7 +90,7 @@ class ActorBody(PropertyClass):
         Returns:
             Float representing yaw
         """
-        return await self.read_value_from_offset(108, Primitive.float32)
+        return await self.read_value_from_member("m_yaw", Primitive.float32)
 
     async def write_yaw(self, yaw: float):
         """
@@ -98,7 +99,7 @@ class ActorBody(PropertyClass):
         Args:
             yaw: The yaw to write
         """
-        await self.write_value_to_offset(108, yaw, Primitive.float32)
+        await self.write_value_to_member("m_yaw", yaw, Primitive.float32)
 
     async def height(self) -> float:
         """
@@ -107,7 +108,7 @@ class ActorBody(PropertyClass):
         Returns:
             Float representing height
         """
-        return await self.read_value_from_offset(132, Primitive.float32)
+        return await self.read_value_from_member("m_fHeight", Primitive.float32)
 
     async def write_height(self, height: float):
         """
@@ -116,7 +117,7 @@ class ActorBody(PropertyClass):
         Args:
             height: The height to write
         """
-        await self.write_value_to_offset(132, height, Primitive.float32)
+        await self.write_value_to_member("m_fHeight", height, Primitive.float32)
 
     async def scale(self) -> float:
         """
@@ -125,7 +126,7 @@ class ActorBody(PropertyClass):
         Returns:
             Float representing scale
         """
-        return await self.read_value_from_offset(112, Primitive.float32)
+        return await self.read_value_from_member("m_scale", Primitive.float32)
 
     async def write_scale(self, scale: float):
         """
@@ -134,7 +135,7 @@ class ActorBody(PropertyClass):
         Args:
             scale: The scale to write
         """
-        await self.write_value_to_offset(112, scale, Primitive.float32)
+        await self.write_value_to_member("m_scale", scale, Primitive.float32)
 
     # Note: internal offset
     async def model_update_scheduled(self) -> bool:
