@@ -1,0 +1,430 @@
+//! Native Deimos launches Wine/Proton without entering a separate namespace.
+use crate::errors::VaultError;
+use std::collections::{HashMap, HashSet};
+use std::env;
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const GAME_EXE: &str = "WizardGraphicalClient.exe";
+const LAUNCH_TOKEN: &str = "WIZLAUNCH_LAUNCH_ID";
+static NEXT_LAUNCH: AtomicU64 = AtomicU64::new(1);
+static LAUNCHES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static REAPING: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+pub(crate) fn home() -> Result<PathBuf, VaultError> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| VaultError::LaunchFailed("HOME is not set".into()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn steam_root() -> Result<PathBuf, VaultError> {
+    if let Some(path) = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    let home = home()?;
+    [".local/share/Steam", ".steam/root", ".steam/steam"]
+        .iter()
+        .map(|p| home.join(p))
+        .find(|p| p.is_dir())
+        .ok_or_else(|| {
+            VaultError::LaunchFailed(
+                "could not locate Steam; set STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+            )
+        })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn wine_prefix() -> Result<PathBuf, VaultError> {
+    if let Some(path) = env::var_os("WIZLAUNCH_PREFIX").or_else(|| env::var_os("WINEPREFIX")) {
+        return Ok(PathBuf::from(path));
+    }
+    let bottle = env::var_os("WIZLAUNCH_BOTTLE").ok_or_else(|| VaultError::LaunchFailed(
+        "set WIZLAUNCH_BOTTLE to your CrossOver bottle name, or WIZLAUNCH_PREFIX to your Wine prefix".into()))?;
+    Ok(home()?
+        .join("Library/Application Support/CrossOver/Bottles")
+        .join(bottle))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn wine_command() -> Result<Command, VaultError> {
+    let runner = env::var_os("WIZLAUNCH_WINE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine")
+        });
+    let prefix = wine_prefix()?;
+    if !prefix.is_dir() {
+        return Err(VaultError::LaunchFailed(format!(
+            "Wine prefix not found: {}",
+            prefix.display()
+        )));
+    }
+    let mut cmd = Command::new(&runner);
+    // CrossOver needs its bottle configuration, not just Wine's WINEPREFIX.
+    if runner.ends_with("CrossOver/bin/wine") {
+        let bottle = prefix
+            .file_name()
+            .ok_or_else(|| VaultError::LaunchFailed("invalid bottle path".into()))?;
+        cmd.arg("--bottle")
+            .arg(bottle)
+            .env("CX_BOTTLE", bottle)
+            .env("CX_BOTTLE_PATH", prefix.parent().unwrap());
+    }
+    cmd.env("WINEPREFIX", prefix);
+    Ok(cmd)
+}
+
+pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u32, VaultError> {
+    #[cfg(target_os = "linux")]
+    {
+        // Wine double-forks. Adopt its orphans so Yama's ptrace_scope=1 still
+        // regards the game as our descendant and permits native memory hooks.
+        unsafe extern "C" {
+            fn prctl(option: i32, ...) -> i32;
+        }
+        if unsafe { prctl(36, 1usize, 0usize, 0usize, 0usize) } != 0 {
+            return Err(VaultError::LaunchFailed(format!(
+                "PR_SET_CHILD_SUBREAPER: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    let bin = Path::new(game_path)
+        .join("Bin")
+        .canonicalize()
+        .map_err(|e| VaultError::LaunchFailed(format!("game Bin directory: {e}")))?;
+    let exe = bin.join(GAME_EXE);
+    if !exe.is_file() {
+        return Err(VaultError::LaunchFailed(format!(
+            "Executable not found: {}",
+            exe.display()
+        )));
+    }
+    let (host, port) = login_server
+        .rsplit_once(':')
+        .filter(|(h, p)| !h.is_empty() && !p.is_empty())
+        .ok_or_else(|| {
+            VaultError::LaunchFailed(format!(
+                "Invalid login server '{login_server}', expected host:port"
+            ))
+        })?;
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let root = steam_root()?;
+        let mut proton = env::var_os("WIZLAUNCH_PROTON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("steamapps/common/Proton - Experimental"));
+        if proton.is_dir() {
+            proton.push("proton");
+        }
+        // The existing Steam prefix has the game's graphics configuration. A
+        // fresh Deimos prefix can reach a window without ever rendering the UI.
+        let library = bin
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "steamapps"))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.join("steamapps"));
+        let steam_prefix = library.join("compatdata/799960");
+        let prefix = env::var_os("WIZLAUNCH_PREFIX")
+            .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH"))
+            .map(PathBuf::from)
+            .or_else(|| steam_prefix.join("pfx").is_dir().then_some(steam_prefix))
+            .unwrap_or(
+                env::var_os("DEIMOS_LINUX_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or(home()?.join(".local/share/Deimos-linux"))
+                    .join("prefix"),
+            );
+        let mut cmd = Command::new(proton);
+        // `run` maps the Steam library drive; `runinprefix` does not. Do not wrap
+        // in steam-run: its private /tmp and user namespace break native hooks.
+        cmd.arg("run")
+            .env("STEAM_COMPAT_DATA_PATH", prefix)
+            .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
+            .env("STEAM_COMPAT_INSTALL_PATH", bin.parent().unwrap())
+            .env(
+                "STEAM_COMPAT_LIBRARY_PATHS",
+                env::var_os("STEAM_COMPAT_LIBRARY_PATHS")
+                    .unwrap_or_else(|| library.into_os_string()),
+            )
+            .env(
+                "PROTON_USE_XALIA",
+                env::var_os("PROTON_USE_XALIA").unwrap_or("0".into()),
+            );
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = wine_command()?;
+
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
+    );
+    cmd.arg(exe);
+    if steam {
+        cmd.arg("-ST");
+    }
+    let mut child = cmd
+        .arg("-L")
+        .arg(host)
+        .arg(port)
+        .current_dir(bin)
+        .env(LAUNCH_TOKEN, &token)
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| VaultError::LaunchFailed(format!("starting game runtime: {e}")))?;
+    let pid = child.id();
+    LAUNCHES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(token, pid);
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+fn is_game(argv0: &str) -> bool {
+    argv0
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case(GAME_EXE)
+}
+
+#[cfg(target_os = "linux")]
+fn game_pids() -> Vec<u32> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+            let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next()?);
+            is_game(&argv0).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn game_pids() -> Vec<u32> {
+    output("ps", &["-axww", "-o", "pid=,comm="])
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            is_game(command.trim()).then(|| pid.parse().ok()).flatten()
+        })
+        .collect()
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    // Match wizwalker's five-second bound so an X server stall cannot hang launch.
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut result = String::new();
+        let _ = stdout.take(4 * 1024 * 1024).read_to_string(&mut result);
+        result
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let result = reader.join().unwrap_or_default();
+                return if status.success() {
+                    result.trim().to_owned()
+                } else {
+                    String::new()
+                };
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn window_area(handle: isize) -> Option<u64> {
+    let geometry = output(
+        "xdotool",
+        &["getwindowgeometry", "--shell", &handle.to_string()],
+    );
+    let value = |key: &str| {
+        geometry
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.parse::<u64>().ok())
+    };
+    let (width, height) = (value("WIDTH=")?, value("HEIGHT=")?);
+    (width > 1 && height > 1).then_some(width * height)
+}
+
+pub fn get_wizard_handles() -> Vec<isize> {
+    #[cfg(target_os = "linux")]
+    return game_pids()
+        .into_iter()
+        .filter_map(|pid| {
+            output("xdotool", &["search", "--pid", &pid.to_string()])
+                .lines()
+                .filter_map(|line| line.parse::<isize>().ok())
+                .filter_map(|handle| {
+                    let area = window_area(handle)?;
+                    (!output("xdotool", &["getwindowname", &handle.to_string()]).is_empty())
+                        .then_some((handle, area))
+                })
+                .max_by_key(|(_, area)| *area)
+                .map(|(handle, _)| handle)
+        })
+        .collect();
+    #[cfg(target_os = "macos")]
+    return game_pids().into_iter().map(|pid| pid as isize).collect();
+}
+
+pub fn get_window_pid(handle: isize) -> u32 {
+    #[cfg(target_os = "linux")]
+    return output("xdotool", &["getwindowpid", &handle.to_string()])
+        .parse()
+        .unwrap_or(0);
+    #[cfg(target_os = "macos")]
+    return u32::try_from(handle).unwrap_or(0);
+}
+
+/// The launch wrapper's PID, for pairing only; memory and signals use the real PID.
+pub fn get_launch_pid(handle: isize) -> u32 {
+    let pid = get_window_pid(handle);
+    // Wine reparents the game to init, losing ancestry before a window appears.
+    // The inherited token survives that reparenting and distinguishes parallel launches.
+    #[cfg(target_os = "linux")]
+    let token = fs::read(format!("/proc/{pid}/environ"))
+        .ok()
+        .and_then(|bytes| {
+            bytes.split(|b| *b == 0).find_map(|item| {
+                String::from_utf8_lossy(item)
+                    .strip_prefix(&format!("{LAUNCH_TOKEN}="))
+                    .map(str::to_owned)
+            })
+        });
+    #[cfg(target_os = "macos")]
+    let token = output("ps", &["eww", "-p", &pid.to_string(), "-o", "command="])
+        .split_whitespace()
+        .find_map(|item| {
+            item.strip_prefix(&format!("{LAUNCH_TOKEN}="))
+                .map(str::to_owned)
+        });
+    let launch_pid = token
+        .as_ref()
+        .and_then(|t| LAUNCHES.get()?.lock().ok()?.get(t).copied())
+        .unwrap_or(0);
+    #[cfg(target_os = "linux")]
+    if launch_pid != 0
+        && REAPING
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(pid)
+    {
+        thread::spawn(move || {
+            unsafe extern "C" {
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            // Subreaper adoption also makes us responsible for reaping the game.
+            let result = unsafe { waitpid(pid as i32, std::ptr::null_mut(), 0) };
+            if result > 0 {
+                LAUNCHES
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .remove(&token.unwrap());
+            }
+            REAPING.get().unwrap().lock().unwrap().remove(&pid);
+        });
+    }
+    launch_pid
+}
+
+pub fn wait_for_launch_handle(pid: u32, timeout_secs: u64) -> Result<isize, VaultError> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if let Some(handle) = get_wizard_handles()
+            .into_iter()
+            .find(|h| get_launch_pid(*h) == pid)
+        {
+            return Ok(handle);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(VaultError::LaunchTimeout(format!(
+        "No game window for launch PID {pid}; check Proton/Wine startup output"
+    )))
+}
+
+pub fn wait_for_new_handle(
+    before: &HashSet<isize>,
+    timeout_secs: u64,
+) -> Result<isize, VaultError> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if let Some(handle) = get_wizard_handles()
+            .into_iter()
+            .find(|h| !before.contains(h))
+        {
+            return Ok(handle);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(VaultError::LaunchTimeout(
+        "No new wizard window detected".into(),
+    ))
+}
+
+// X11 and macOS have no equivalent to Win32 EnableWindow for another process.
+pub fn enable_window(_handle: isize, _enable: bool) {}
+
+pub fn is_window_valid(handle: isize) -> bool {
+    #[cfg(target_os = "linux")]
+    return !output(
+        "xdotool",
+        &["getwindowgeometry", "--shell", &handle.to_string()],
+    )
+    .is_empty();
+    #[cfg(target_os = "macos")]
+    return game_pids().contains(&get_window_pid(handle));
+}
+
+pub fn kill_process_by_handle(handle: isize) -> Result<bool, VaultError> {
+    let pid = get_window_pid(handle);
+    if pid == 0 {
+        return Ok(false);
+    }
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .map_err(|e| VaultError::LaunchFailed(format!("SIGTERM to game PID {pid}: {e}")))?;
+    Ok(status.success())
+}
