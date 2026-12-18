@@ -23,29 +23,30 @@ from wizwalker.memory.memory_object import Primitive, DynamicMemoryObject, Prope
 
 
 class AdventurePartyJoinInfo(PropertyClass):
+    WIZ_TYPE = "AdventurePartyJoinInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def adventure_party_gid(self) -> int:
-        return await self.read_value_from_offset(0x48, Primitive.uint64)
+        return await self.read_value_from_member("m_adventurePartyGID", Primitive.uint64)
 
     async def adventure_party_name(self) -> int:
-        return await self.read_value_from_offset(0x50, Primitive.uint32)
+        return await self.read_value_from_member("m_adventurePartyName", Primitive.uint32)
 
     async def adventure_party_name_locale(self) -> int:
-        return await self.read_value_from_offset(0x54, Primitive.uint32)
+        return await self.read_value_from_member("m_adventurePartyNameLocale", Primitive.uint32)
 
     async def purpose_type(self) -> int:
-        return await self.read_value_from_offset(0x58, Primitive.uint32)
+        return await self.read_value_from_member("m_purposeType", Primitive.uint32)
 
     async def purpose_world_id(self) -> int:
-        return await self.read_value_from_offset(0x5C, Primitive.uint32)
+        return await self.read_value_from_member("m_purposeWorldID", Primitive.uint32)
 
     async def party_size(self) -> int:
-        return await self.read_value_from_offset(0x60, Primitive.uint32)
+        return await self.read_value_from_member("m_partySize", Primitive.uint32)
 
     async def online_count(self) -> int:
-        return await self.read_value_from_offset(0x64, Primitive.uint32)
+        return await self.read_value_from_member("m_onlineCount", Primitive.uint32)
 
 
 class DynamicAdventurePartyJoinInfo(DynamicMemoryObject, AdventurePartyJoinInfo):

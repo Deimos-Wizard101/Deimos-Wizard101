@@ -42,7 +42,7 @@ def _build_rpc_trampoline(done_addr: int, shell_addr: int, orig_bytes: bytes, re
     )
     return pre + guarded + post
 
-from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady
+from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady, PatternFailed
 from .hooks import (
     ChatHook,
     ChatSendHook,
@@ -59,6 +59,8 @@ from .hooks import (
     AhmarraAutoPuzzleHook,
     UpdateZoneCounterHook,
     ServerMoveSnapbackHook,
+    CalescentTrackerActiveHook,
+    CalescentTrackerPositionHook,
     MemoryHook
 )
 from .memory_reader import MemoryReader, Primitive
@@ -79,6 +81,16 @@ class HookHandler(MemoryReader):
     # rounded down
     AUTOBOT_SIZE = 3900
 
+    AUTOBOT_PATTERN_TWO = (
+        rb"\x48\x89\x5C\x24.\x48\x89\x74\x24.\x48\x89\x7C\x24."
+        rb"\x55\x41\x54\x41\x55\x41\x56\x41\x57"
+        rb"\x48\x8D\xAC\x24....\x48\x81\xEC...."
+        rb"\x48\x8B\x05....\x48\x33\xC4\x48\x89\x85...."
+        rb"\x4C\x8B\xF1.......\x80......\x0F\x84...."
+    )
+    # rounded down
+    AUTOBOT_SIZE_TWO = 4100
+
     def __init__(self, process: pymem.Pymem, client):
         super().__init__(process)
 
@@ -88,6 +100,7 @@ class HookHandler(MemoryReader):
         self._autobot_lock = None
         self._original_autobot_bytes = b""
         self._autobot_pos = 0
+        self._game_compiled_type = 0
 
         # Linux thread-hijack RPC (start_thread): a cached writable done-flag.
         self._rpc_done = None
@@ -115,7 +128,13 @@ class HookHandler(MemoryReader):
         self._dance_moves_transtable = str.maketrans("abcd", "WDSA")
 
     async def _get_open_autobot_address(self, size: int) -> int:
-        if self._autobot_pos + size > self.AUTOBOT_SIZE:
+        if self._game_compiled_type == 1:
+            autobot_size = self.AUTOBOT_SIZE
+
+        elif self._game_compiled_type == 2:
+            autobot_size = self.AUTOBOT_SIZE_TWO
+
+        if self._autobot_pos + size > autobot_size:
             raise RuntimeError("Somehow went over autobot size")
 
         addr = self._autobot_address + self._autobot_pos
@@ -127,20 +146,28 @@ class HookHandler(MemoryReader):
         return addr
 
     async def _get_autobot_address(self):
-        from wizwalker import PatternFailed
-
-        try:
-            addr = await self.pattern_scan(
-                self.AUTOBOT_PATTERN, module="WizardGraphicalClient.exe"
-            )
-        except PatternFailed:
-            addr = None
+        # Detect which compilation the client is by which autobot pattern matches;
+        # each build (compiled type) lays the cave function out differently and the
+        # hooks branch on self._game_compiled_type to match.
+        addr = None
+        for compiled_type, pattern in (
+            (1, self.AUTOBOT_PATTERN),
+            (2, self.AUTOBOT_PATTERN_TWO),
+        ):
+            try:
+                addr = await self.pattern_scan(
+                    pattern, module="WizardGraphicalClient.exe"
+                )
+            except PatternFailed:
+                addr = None
+            if addr is not None:
+                self._game_compiled_type = compiled_type
+                break
 
         # A prior session that exited uncleanly (SIGKILL/crash) can leave the
-        # autobot zeroed, so the in-memory pattern no longer matches. The region
-        # is real .text present in the module on disk, so recover it from there and
-        # carry on — no client restart needed. Linux only; Windows wizwalker keeps
-        # its original behavior.
+        # autobot zeroed, so no in-memory pattern matches. The region is real .text
+        # present in the module on disk, so recover it from there and carry on — no
+        # client restart needed. Linux only; Windows keeps its original behavior.
         if addr is None and sys.platform != "win32":
             addr = await self._heal_autobot_from_disk()
 
@@ -163,12 +190,17 @@ class HookHandler(MemoryReader):
 
             exe = utils.get_wiz_install() / "Bin" / "WizardGraphicalClient.exe"
             data = exe.read_bytes()
-            match = regex.search(self.AUTOBOT_PATTERN, data, regex.DOTALL)
-            if match is None:
-                return None
-            file_off = match.start()
-            rva = pefile.PE(str(exe), fast_load=True).get_rva_from_offset(file_off)
-            return rva, data[file_off:file_off + self.AUTOBOT_SIZE]
+            for compiled_type, pattern, size in (
+                (1, self.AUTOBOT_PATTERN, self.AUTOBOT_SIZE),
+                (2, self.AUTOBOT_PATTERN_TWO, self.AUTOBOT_SIZE_TWO),
+            ):
+                match = regex.search(pattern, data, regex.DOTALL)
+                if match is not None:
+                    self._game_compiled_type = compiled_type
+                    file_off = match.start()
+                    rva = pefile.PE(str(exe), fast_load=True).get_rva_from_offset(file_off)
+                    return rva, data[file_off:file_off + size]
+            return None
         except Exception as exc:
             logger.opt(exception=exc).debug("Autobot disk lookup failed")
             return None
@@ -199,22 +231,31 @@ class HookHandler(MemoryReader):
             await self._get_autobot_address()
 
             # Save the whole region we are about to zero, not just the pattern:
-            # the autobot spans real code (only a fraction of AUTOBOT_SIZE is
-            # padding), so a pattern-length restore leaves the rest zeroed and
-            # corrupts the target's .text once unhooked. Restoring the full span
-            # returns the client to a pristine state after close().
+            # the autobot spans real code (only a fraction of the size is padding),
+            # so a pattern-length restore leaves the rest zeroed and corrupts the
+            # target's .text once unhooked. Restoring the full span returns the
+            # client to a pristine state after close(). The size depends on which
+            # build (compiled type) the autobot function came from.
+            autobot_size = (
+                self.AUTOBOT_SIZE if self._game_compiled_type == 1
+                else self.AUTOBOT_SIZE_TWO
+            )
             self._original_autobot_bytes = await self.read_bytes(
-                self._autobot_address, self.AUTOBOT_SIZE
+                self._autobot_address, autobot_size
             )
             logger.debug(
                 f"Got original bytes {self._original_autobot_bytes} from autobot"
             )
-            await self.write_bytes(self._autobot_address, b"\x00" * self.AUTOBOT_SIZE)
+            await self.write_bytes(self._autobot_address, b"\x00" * autobot_size)
 
     async def _rewrite_autobot(self):
         if self._autobot_address is not None:
+            autobot_size = (
+                self.AUTOBOT_SIZE if self._game_compiled_type == 1
+                else self.AUTOBOT_SIZE_TWO
+            )
             compare_bytes = await self.read_bytes(
-                self._autobot_address, self.AUTOBOT_SIZE
+                self._autobot_address, autobot_size
             )
             # Give some time for execution point to leave hooks
             await asyncio.sleep(0.5)
@@ -388,6 +429,53 @@ class HookHandler(MemoryReader):
             )
 
     # TODO: make this faster
+    async def check_hooks(self) -> dict:
+        """Scan every hook's byte pattern WITHOUT injecting and report what resolves.
+
+        After a client patch this names exactly which hooks need a new signature,
+        instead of leaving breakage to be discovered as silent wrong behavior.
+        Returns ``{HookName: "ok" | "NOT FOUND" | "AMBIGUOUS (n)" | "ERROR: ..."}``.
+        """
+        from wizwalker import PatternFailed, PatternMultipleResults
+        from . import hooks as _hooks
+
+        def _all_hook_classes(cls):
+            for sub in cls.__subclasses__():
+                yield sub
+                yield from _all_hook_classes(sub)
+
+        report: dict[str, str] = {}
+        seen = set()
+        for hook_cls in _all_hook_classes(_hooks.SimpleHook):
+            if hook_cls in seen:
+                continue
+            seen.add(hook_cls)
+            pattern = getattr(hook_cls, "pattern", None)
+            if not pattern:
+                continue
+            module = getattr(hook_cls, "module", "WizardGraphicalClient.exe")
+            try:
+                matches = await self.pattern_scan(
+                    pattern, module=module, return_multiple=True
+                )
+                n = len(matches)
+                report[hook_cls.__name__] = (
+                    "ok" if n == 1 else ("NOT FOUND" if n == 0 else f"AMBIGUOUS ({n})")
+                )
+            except (PatternFailed, PatternMultipleResults):
+                report[hook_cls.__name__] = "NOT FOUND"
+            except Exception as exc:  # pragma: no cover - diagnostic only
+                report[hook_cls.__name__] = f"ERROR: {exc!r}"
+
+        broken = sorted(k for k, v in report.items() if v != "ok")
+        logger.info(
+            f"[hook check] {len(report) - len(broken)}/{len(report)} hook patterns "
+            f"resolve; broken: {broken or 'none'}"
+        )
+        for name in sorted(report):
+            logger.info(f"[hook check]   {name}: {report[name]}")
+        return report
+
     async def activate_all_hooks(
         self, *, wait_for_ready: bool = True, timeout: float = None
     ):
@@ -428,18 +516,78 @@ class HookHandler(MemoryReader):
                 await self._flush_code_batch()
             return
 
-        await self.activate_player_hook(wait_for_ready=False)
-        # quest hook is not written if the quest arrow is off
-        await self.activate_quest_hook()
-        await self.activate_player_stat_hook(wait_for_ready=False)
-        await self.activate_client_hook(wait_for_ready=False)
-        await self.activate_root_window_hook(wait_for_ready=False)
-        await self.activate_render_context_hook(wait_for_ready=False)
-        await self.activate_movement_teleport_hook(wait_for_ready=False)
-        await self.activate_drops_toggle_hook(wait_for_ready=False)
-        await self.activate_auto_puzzle_hook(wait_for_ready=False)
-        await self.activate_update_zone_counter_hook(wait_for_ready=False)
-        await self.activate_server_move_snapback_hook(wait_for_ready=False)
+        # Resolve the autobot (code cave) up front. Its scan also detects which
+        # build the client is (self._game_compiled_type), and the pattern-branching
+        # hooks below read that at construction time — so it must be set before any
+        # hook is built. Doing it here (rather than lazily on the first hook's
+        # allocation) also makes a missing cave surface as its own root cause
+        # instead of five cascading "essential hook failed" errors.
+        await self._prepare_autobot()
+
+        # Resilient activation: when the client is patched a hook's byte pattern
+        # can stop resolving, but that must not abort the hooks that still work.
+        # Activate each independently and collect failures with their exceptions.
+        # wizwalker's own logger is disabled by consumers (logger.disable), so a
+        # failure here would otherwise be invisible until a later read raised a
+        # cryptic "<hook> is not active" — instead, the ESSENTIAL base-pointer
+        # hooks (the ones every read depends on) raise an aggregated, detailed
+        # error the caller can surface, while the optional feature/event hooks
+        # (teleport, drops, snapback, the dance/calescent helpers) stay non-fatal.
+        from wizwalker import WizWalkerMemoryError
+
+        activators = [
+            ("PlayerHook", lambda: self.activate_player_hook(wait_for_ready=False)),
+            ("QuestHook", lambda: self.activate_quest_hook()),
+            ("PlayerStatHook", lambda: self.activate_player_stat_hook(wait_for_ready=False)),
+            ("ClientHook", lambda: self.activate_client_hook(wait_for_ready=False)),
+            ("RootWindowHook", lambda: self.activate_root_window_hook(wait_for_ready=False)),
+            ("RenderContextHook", lambda: self.activate_render_context_hook(wait_for_ready=False)),
+            ("MovementTeleportHook", lambda: self.activate_movement_teleport_hook(wait_for_ready=False)),
+            ("DropsToggleHook", lambda: self.activate_drops_toggle_hook(wait_for_ready=False)),
+            ("AhmarraAutoPuzzleHook", lambda: self.activate_auto_puzzle_hook(wait_for_ready=False)),
+            ("UpdateZoneCounterHook", lambda: self.activate_update_zone_counter_hook(wait_for_ready=False)),
+            ("ServerMoveSnapbackHook", lambda: self.activate_server_move_snapback_hook(wait_for_ready=False)),
+            ("CalescentTrackerActiveHook", lambda: self.activate_calescent_tracker_active_hook(wait_for_ready=False)),
+            ("CalescentTrackerPositionHook", lambda: self.activate_calescent_tracker_position_hook(wait_for_ready=False)),
+        ]
+        # These feed _base_addrs values that reads/_init depend on — a client
+        # missing any of them is unusable, so their failure is fatal (and loud).
+        essential = {
+            "PlayerHook",
+            "PlayerStatHook",
+            "ClientHook",
+            "RootWindowHook",
+            "RenderContextHook",
+        }
+        failures: dict[str, Exception] = {}
+        for name, activate in activators:
+            try:
+                await activate()
+            except HookAlreadyActivated:
+                pass
+            except Exception as exc:  # keep going; one bad hook must not kill the rest
+                failures[name] = exc
+                logger.exception(f"[hook] {name}: failed to activate")
+
+        def _detail(names):
+            return "; ".join(
+                f"{n}: {type(failures[n]).__name__}: {failures[n]}" for n in names
+            )
+
+        essential_failed = [n for n in failures if n in essential]
+        feature_failed = [n for n in failures if n not in essential]
+        if feature_failed:
+            logger.error(
+                f"[hook] optional hooks did not activate (client likely patched): "
+                f"{_detail(feature_failed)}"
+            )
+        if essential_failed:
+            raise WizWalkerMemoryError(
+                f"essential hooks failed to activate "
+                f"({len(essential_failed)}/{len(essential)}): {_detail(essential_failed)}. "
+                f"The client is likely patched; these base-pointer hooks need new "
+                f"signatures for this build."
+            )
 
         if wait_for_ready:
             wait_tasks = []
@@ -450,7 +598,9 @@ class HookHandler(MemoryReader):
                 "current_root_window",
                 "current_render_context",
             ]:
-                value = self._base_addrs[atter_name]
+                value = self._base_addrs.get(atter_name)
+                if value is None:
+                    continue  # hook didn't activate (reported above); don't crash
                 wait_tasks.append(
                     asyncio.create_task(self._wait_for_value(value, timeout))
                 )
@@ -787,6 +937,72 @@ class HookHandler(MemoryReader):
         return await self._read_hook_base_addr(
             "current_render_context", "Render context"
         )
+
+    async def activate_calescent_tracker_active_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookAlreadyActivated("Calescent tracker active")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_active_hook = CalescentTrackerActiveHook(self)
+        await calescent_tracker_active_hook.hook()
+
+        self._active_hooks[CalescentTrackerActiveHook] = calescent_tracker_active_hook
+        self._base_addrs[
+            "tracker_active_bool"
+        ] = calescent_tracker_active_hook.tracker_active_bool
+
+    async def deactivate_calescent_tracker_active_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookNotActive("Calescent tracker active")
+
+        hook = self._active_hooks.pop(CalescentTrackerActiveHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_active_bool"]
+
+    async def read_calescent_tracker_active_bool(self):
+        addr = self._base_addrs.get("tracker_active_bool")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerActiveHook)
+
+        return addr
+
+    async def activate_calescent_tracker_position_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookAlreadyActivated("Calescent tracker position")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_position_hook = CalescentTrackerPositionHook(self)
+        await calescent_tracker_position_hook.hook()
+
+        self._active_hooks[CalescentTrackerPositionHook] = calescent_tracker_position_hook
+        self._base_addrs[
+            "tracker_position"
+        ] = calescent_tracker_position_hook.tracker_position
+
+    async def deactivate_calescent_tracker_position_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookNotActive("Calescent tracker position")
+
+        hook = self._active_hooks.pop(CalescentTrackerPositionHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_position"]
+
+    async def read_current_calescent_tracker_position_base(self):
+        addr = self._base_addrs.get("tracker_position")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerPositionHook)
+
+        return addr
 
     async def activate_movement_teleport_hook(
             self, *, wait_for_ready: bool = False, timeout: float = None

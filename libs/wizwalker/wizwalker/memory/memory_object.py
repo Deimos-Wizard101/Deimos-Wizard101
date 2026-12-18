@@ -41,6 +41,32 @@ class MemoryObject(MemoryReader):
         base_address = await self.read_base_address()
         await self.write_typed(base_address + offset, value, data_type)
 
+    # ── member-name offset resolution (type-dump backed) ──────────────
+    # WIZ_TYPE is the KI class name (e.g. "SpellRank"); subclasses set it so the
+    # offset for a member comes from the current client's own reflection dump
+    # instead of a hardcoded literal. See wizwalker.memory.type_dump.
+    WIZ_TYPE: str = None
+
+    def _member_offset(self, member: str) -> int:
+        from .type_dump import get_type_dump
+
+        if self.WIZ_TYPE is None:
+            raise ValueError(
+                f"{type(self).__name__} has no WIZ_TYPE set for member-name "
+                f"offset resolution"
+            )
+        cached = self._offset_lookup_cache.get((self.WIZ_TYPE, member))
+        if cached is None:
+            cached = get_type_dump().offset(self.WIZ_TYPE, member)
+            self._offset_lookup_cache[(self.WIZ_TYPE, member)] = cached
+        return cached
+
+    async def read_value_from_member(self, member: str, data_type: Primitive) -> Any:
+        return await self.read_value_from_offset(self._member_offset(member), data_type)
+
+    async def write_value_to_member(self, member: str, value: Any, data_type: Primitive):
+        await self.write_value_to_offset(self._member_offset(member), value, data_type)
+
     async def pattern_scan_offset(
             self,
             pattern: bytes,
@@ -453,6 +479,36 @@ class PropertyClass(MemoryObject):
             return await self.read_type_name()
         except (MemoryReadError, UnicodeDecodeError):
             return ""
+
+    async def dynamic_member_offset(self, *members: str) -> int:
+        """Offset of the first of ``members`` the object's *runtime* class has.
+
+        ``_member_offset`` scopes lookups to the static ``WIZ_TYPE``, which is
+        wrong for readers that hang off a base class (``Window``) but address
+        members only a derived class declares. The runtime class name comes off
+        the vtable, so scope the lookup to that instead.
+        """
+        from .type_dump import TypeDumpError, get_type_dump
+
+        type_name = await self.maybe_read_type_name()
+        key = (type_name, members)
+        if key not in self._offset_lookup_cache:
+            offsets = {}
+            if type_name:
+                try:
+                    offsets = get_type_dump().offsets(type_name)
+                except TypeDumpError:
+                    pass
+            self._offset_lookup_cache[key] = next(
+                (offsets[m] for m in members if m in offsets), None
+            )
+
+        offset = self._offset_lookup_cache[key]
+        if offset is None:
+            raise TypeDumpError(
+                f"runtime class {type_name!r} declares none of {members}"
+            )
+        return offset
 
     async def read_type_name(self) -> str:
         vtable = await self.read_value_from_offset(0, Primitive.int64)

@@ -149,23 +149,28 @@ class MouseHandler:
             use_post: If PostMessage should be used instead of SendMessage
         """
         if sys.platform != "win32":
-            # Real X11 click on the game window: position the pointer over the
-            # target (window-relative) and press/release the button. click_predelay
-            # lets the game register the move before the press, as on Windows.
+            # Mouseless click: deliver a synthetic button event straight to the
+            # game's X window (zhol.X11Input) at window-relative (x, y). The real
+            # pointer never moves and the window needn't be foreground. The native
+            # call holds the press briefly (Wine ignores a zero-length press), so
+            # run it off the event loop. Then park the game pointer off-client to
+            # clear the hover, matching Windows.
             button = 3 if right_click else 1
+            hold_ms = int(sleep_duration * 1000) if sleep_duration > 0 else 40
             if self.click_lock is None:
                 self.click_lock = asyncio.Lock()
             async with self.click_lock:
-                # the window must be foreground to receive a real pointer click
-                _linux.focus_window(self.client.window_handle)
-                await self.set_mouse_position(x, y)
-                await asyncio.sleep(self.click_predelay)
-                _linux.mouse_button(button, True)
-                if sleep_duration > 0:
-                    await asyncio.sleep(sleep_duration)
-                _linux.mouse_button(button, False)
-                # move pointer off the client afterwards, matching Windows
-                await self.set_mouse_position(-100, -100)
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(
+                    None,
+                    _linux.synthetic_click,
+                    self.client.window_handle, x, y, button, hold_ms,
+                )
+                await loop.run_in_executor(
+                    None,
+                    _linux.synthetic_move,
+                    self.client.window_handle, -100, -100,
+                )
             return
 
         # We don't have to check if the hook is active since it will just error
@@ -216,10 +221,13 @@ class MouseHandler:
             use_post: If PostMessage should be used instead of SendMessage
         """
         if sys.platform != "win32":
-            # xdotool --window takes window-relative (client) coords directly, so
-            # no ClientToScreen is needed; absolute screen coords skip --window.
+            # Mouseless move: synthetic MotionNotify to the game window at
+            # window-relative (client) coords — the real pointer doesn't move.
+            # Absolute screen coords (rare) still go through the real pointer.
             if convert_from_client:
-                _linux.move_mouse_to_window(self.client.window_handle, x, y)
+                await asyncio.get_event_loop().run_in_executor(
+                    None, _linux.synthetic_move, self.client.window_handle, x, y
+                )
             else:
                 _linux.move_mouse_abs(x, y)
             return None

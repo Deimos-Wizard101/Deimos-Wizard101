@@ -138,27 +138,40 @@ def set_window_title(handle: int, title: str):
     _run_nowait(["xdotool", "set_window", "--name", title, str(handle)])
 
 
-# ---- input (xdotool; delivered to the focused window via XTEST) ----
-# Windows virtual-key code -> xdotool keysym for the keys wizwalker sends.
-_VK_TO_KEYSYM = {
-    8: "BackSpace", 9: "Tab", 13: "Return", 27: "Escape", 32: "space",
-    37: "Left", 38: "Up", 39: "Right", 40: "Down", 46: "Delete",
-    **{i: chr(i) for i in range(48, 58)},          # 0-9
-    **{i: chr(i).lower() for i in range(65, 91)},  # A-Z -> a-z
-    **{111 + i: f"F{i}" for i in range(1, 13)},     # F1..F12 (112..123)
+def set_window_geometry(win: int, x: int, y: int, w: int, h: int):
+    """Best-effort move+resize of the game window. Honored on floating WMs; a
+    tiling WM (Hyprland, sway, …) owns the layout and may ignore it — resolution
+    forcing keys off the window's ACTUAL size regardless, so the user resizing via
+    the WM still works."""
+    _run_nowait(["xdotool", "windowsize", str(win), str(int(w)), str(int(h))])
+    _run_nowait(["xdotool", "windowmove", str(win), str(int(x)), str(int(y))])
+
+
+# ---- keyboard input (zhol native backend; synthetic X11 key events) ----
+# Windows virtual-key code -> X keysym NUMBER for the keys wizwalker sends. zhol
+# delivers synthetic KeyPress/KeyRelease straight to the game window, so (like the
+# mouse) the real keyboard is untouched and the window needn't be focused. Single
+# ASCII keysyms equal the char code ('w' = 0x77); named keys use keysymdef values.
+_KEYSYM_NAMES = {
+    8: 0xFF08, 9: 0xFF09, 13: 0xFF0D, 27: 0xFF1B, 32: 0x20,   # BS,Tab,Ret,Esc,space
+    37: 0xFF51, 38: 0xFF52, 39: 0xFF53, 40: 0xFF54, 46: 0xFFFF,  # Left,Up,Right,Down,Del
+    **{i: ord(chr(i)) for i in range(48, 58)},         # 0-9
+    **{i: ord(chr(i).lower()) for i in range(65, 91)}, # A-Z -> a-z keysyms
+    **{111 + i: 0xFFBE + (i - 1) for i in range(1, 13)},  # F1..F12
 }
 
 
-def keysym_for_vk(vk: int) -> Optional[str]:
-    return _VK_TO_KEYSYM.get(vk)
+def keysym_for_vk(vk: int) -> Optional[int]:
+    """X keysym NUMBER for a Windows virtual-key code, or None if unmapped."""
+    return _KEYSYM_NAMES.get(vk)
 
 
 def send_key_to_window(win: int, vk: int):
+    """Tap a key on the game window (press+release)."""
     keysym = keysym_for_vk(vk)
     if keysym is None:
         return
-    _run_nowait(["xdotool", "windowactivate", str(win)])
-    _run_nowait(["xdotool", "key", "--clearmodifiers", keysym])
+    _get_x11_input().key_tap(int(win), keysym, 40)
 
 
 def send_keydown_to_window(win: int, vk: int):
@@ -166,8 +179,7 @@ def send_keydown_to_window(win: int, vk: int):
     keysym = keysym_for_vk(vk)
     if keysym is None:
         return
-    _run_nowait(["xdotool", "windowactivate", str(win)])
-    _run_nowait(["xdotool", "keydown", "--clearmodifiers", keysym])
+    _get_x11_input().key(int(win), keysym, True)
 
 
 def send_keyup_to_window(win: int, vk: int):
@@ -175,7 +187,7 @@ def send_keyup_to_window(win: int, vk: int):
     keysym = keysym_for_vk(vk)
     if keysym is None:
         return
-    _run_nowait(["xdotool", "keyup", "--clearmodifiers", keysym])
+    _get_x11_input().key(int(win), keysym, False)
 
 
 # ---- mouse (xdotool; real pointer events to the XWayland game window) ----
@@ -207,6 +219,49 @@ def mouse_button(button: int, down: bool):
     _run_nowait(
         ["xdotool", "mousedown" if down else "mouseup", str(int(button))]
     )
+
+
+# ---- mouseless input (zhol native backend; synthetic X11 events) ----
+# The xdotool helpers above warp the REAL pointer and need the window foreground.
+# zhol.X11Input delivers synthetic MotionNotify/ButtonPress/ButtonRelease straight
+# to the game's X window (XSendEvent): the real cursor never moves, focus isn't
+# stolen, and it works on a backgrounded window. This is the mouseless click path.
+# Coordinates are window-relative; `win` is the game's X11 window id.
+_x11_input = None
+
+
+def _get_x11_input():
+    global _x11_input
+    if _x11_input is None:
+        import zhol
+
+        _x11_input = zhol.X11Input()
+    return _x11_input
+
+
+def synthetic_move(win: int, x: int, y: int):
+    """Move the game's pointer to window-relative (x, y) without moving the real one."""
+    _get_x11_input().move_pointer(int(win), int(x), int(y))
+
+
+def set_resizable(win: int, resizable: bool = True):
+    """Let the WM resize the game window by clearing the fixed min==max size hints
+    Wine pins it with (the X11 analogue of adding WS_THICKFRAME). Idempotent —
+    re-assert each tick to self-heal when the client re-pins them on a mode change."""
+    _get_x11_input().set_resizable(int(win), bool(resizable))
+
+
+def synthetic_click(win: int, x: int, y: int, button: int = 1, hold_ms: int = 40,
+                    isolate: bool = True):
+    """Synthetic press+release at window-relative (x, y). button: 1=left, 3=right.
+
+    Wine ignores a zero-duration press, so the press is held `hold_ms` before the
+    release (that hold runs in native code, so call this off the event loop, e.g.
+    via run_in_executor). With `isolate` the window is made pointer-passthrough for
+    the click so the real mouse can't disturb it — the click re-positions under
+    isolation, so it lands even if the real pointer was moving the game cursor.
+    """
+    _get_x11_input().click(int(win), int(x), int(y), int(button), int(hold_ms), bool(isolate))
 
 
 # ---- install path ----

@@ -4,8 +4,9 @@ from wizwalker.memory.memory_object import DynamicMemoryObject
 
 # real name unknown
 class MadlibBlock(DynamicMemoryObject):
+    WIZ_TYPE = "MadlibBlock"
     async def identifier(self) -> str:
-        return await self.read_string_from_offset(0x60)
+        return await self.read_string_from_offset(self._member_offset("m_blockToken"))
 
     async def entries(self) -> list[MadlibArg]:
         result = []
