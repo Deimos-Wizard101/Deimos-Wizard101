@@ -1,239 +1,149 @@
-name: Release Deimos
+name: release
 
+# Releases are cut by bumping `version` in Cargo.toml. Pushing that to main
+# builds every target and publishes them under a `v<version>` tag; any other
+# change to Cargo.toml (a new dependency, say) is ignored.
 on:
   push:
-    branches:
-      - main  # Only trigger on main branch pushes
-  
-  # Optional: Allow manual release creation
+    branches: [main]
+    paths: ["Cargo.toml"]
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Release the current Cargo.toml version even if unchanged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
-  release:
-    runs-on: windows-latest
-    
-    permissions:
-      contents: write  # Required to create releases
-      
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # Full history for changelog
-    
-    - name: Extract version from Deimos.py
-      id: version
-      shell: bash
-      run: |
-        echo "Extracting version from Deimos.py..."
-        
-        # Check if Deimos.py exists
-        if [ ! -f "Deimos.py" ]; then
-          echo "ERROR: Deimos.py not found in repository root"
-          exit 1
-        fi
-        
-        # Extract version using grep and sed
-        VERSION_LINE=$(grep -n "tool_version: str = " Deimos.py | head -1)
-        
-        if [ -z "$VERSION_LINE" ]; then
-          echo "ERROR: Could not find 'tool_version: str = ' in Deimos.py"
-          echo "Make sure the version is defined as: tool_version: str = 'x.x.x'"
-          exit 1
-        fi
-        
-        # Extract the version number from the line
-        VERSION_NUMBER=$(echo "$VERSION_LINE" | sed -n "s/.*tool_version: str = ['\"]\\([^'\"]*\\)['\"].*/\\1/p")
-        
-        if [ -z "$VERSION_NUMBER" ]; then
-          echo "ERROR: Could not parse version number from: $VERSION_LINE"
-          echo "Make sure the version format is: tool_version: str = 'x.x.x'"
-          exit 1
-        fi
-        
-        # Validate version format (basic semver check)
-        if ! echo "$VERSION_NUMBER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$'; then
-          echo "ERROR: Invalid version format: $VERSION_NUMBER"
-          echo "Expected format: x.x.x or x.x.x-suffix (e.g., 1.2.3 or 1.2.3-beta)"
-          exit 1
-        fi
-        
-        VERSION_TAG="v${VERSION_NUMBER}"
-        
-        echo "VERSION_TAG=${VERSION_TAG}" >> $GITHUB_OUTPUT
-        echo "VERSION_NUMBER=${VERSION_NUMBER}" >> $GITHUB_OUTPUT
-        echo "Found version: ${VERSION_NUMBER} (tag: ${VERSION_TAG})"
-    
-    - name: Check if release already exists
-      id: check_release
-      shell: bash
-      run: |
-        echo "Checking if release ${{ steps.version.outputs.VERSION_TAG }} already exists..."
-        
-        # Check if tag exists
-        if git rev-parse "${{ steps.version.outputs.VERSION_TAG }}" >/dev/null 2>&1; then
-          echo "ERROR: Git tag ${{ steps.version.outputs.VERSION_TAG }} already exists"
-          echo "This version has already been released. Please increment the version in Deimos.py"
-          exit 1
-        fi
-        
-        # Check if GitHub release exists using GitHub CLI
-        if gh release view "${{ steps.version.outputs.VERSION_TAG }}" >/dev/null 2>&1; then
-          echo "ERROR: GitHub release ${{ steps.version.outputs.VERSION_TAG }} already exists"
-          echo "This version has already been released. Please increment the version in Deimos.py"
-          exit 1
-        fi
-        
-        echo "✓ Release ${{ steps.version.outputs.VERSION_TAG }} does not exist yet"
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    
-    - name: Install uv
-      uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-    - name: Set up Python
-      run: uv python install
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          read_version() { grep -m1 '^version' <<<"$1" | sed -E 's/.*"(.*)".*/\1/'; }
 
-    - name: Install dependencies
-      run: uv sync --group dev
+          current=$(read_version "$(cat Cargo.toml)")
+          echo "version=$current" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $current"
 
-    - name: Build update helper (Rust)
-      shell: bash
-      run: |
-        cargo build --release --manifest-path libs/updater/Cargo.toml
-        ls -la libs/updater/target/release/deimos-updater.exe
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "Forced by workflow_dispatch."
+            exit 0
+          fi
 
-    - name: Build with PyInstaller
-      run: |
-        uv run --group dev pyinstaller --noconfirm --clean Deimos.spec
-        echo "Build completed successfully"
-        dir dist
+          # A tag that already exists means this version shipped; never
+          # re-release over it.
+          if git ls-remote --exit-code --tags origin "refs/tags/v$current" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Tag v$current already exists; nothing to do."
+            exit 0
+          fi
 
-    - name: Verify required files exist
-      shell: bash
-      run: |
-        echo "Checking for required files..."
-        if [ ! -f "dist/Deimos.exe" ]; then
-          echo "ERROR: Deimos.exe not found in dist folder"
-          exit 1
-        fi
-        if [ ! -f "LICENSE" ]; then
-          echo "ERROR: LICENSE file not found"
-          exit 1
-        fi
-        echo "All required files found ✓"
-        echo "Deimos.exe size: $(stat -c%s dist/Deimos.exe) bytes"
+          # Cargo.lock pins this package's own version, so bumping only
+          # Cargo.toml makes the build's --locked fail with a far less obvious
+          # message than this one.
+          locked=$(awk '/^name = "wizpatch"$/{getline; print}' Cargo.lock | sed -E 's/.*"(.*)".*/\1/')
+          if [ "$locked" != "$current" ]; then
+            echo "::error::Cargo.lock says $locked but Cargo.toml says $current." \
+                 "Run a cargo command locally and commit the updated Cargo.lock."
+            exit 1
+          fi
 
-    - name: Generate checksum
-      shell: powershell
-      run: |
-        $hash = (Get-FileHash "dist/Deimos.exe" -Algorithm SHA256).Hash.ToLower()
-        "$hash  Deimos.exe" | Out-File -FilePath "dist/Deimos.exe.sha256" -Encoding ascii -NoNewline
-        Write-Host "SHA256: $hash"
+          previous=""
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            previous=$(read_version "$(git show HEAD~1:Cargo.toml 2>/dev/null || true)")
+          fi
+          echo "Previous version: ${previous:-none}"
 
-    - name: Create release package
-      shell: powershell
-      run: |
-        Write-Host "Creating release package..."
-        New-Item -ItemType Directory -Path "release" -Force
+          if [ "$current" != "$previous" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Version unchanged; nothing to do."
+          fi
 
-        # Copy files to release directory
-        Copy-Item "dist/Deimos.exe" -Destination "release/"
-        Copy-Item "LICENSE" -Destination "release/"
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-14
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
 
-        # Create zip file with version in name using PowerShell
-        $zipName = "Deimos-${{ steps.version.outputs.VERSION_TAG }}.zip"
-        Compress-Archive -Path "release/*" -DestinationPath $zipName -Force
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
-        Write-Host "Release package created: $zipName"
-        Write-Host "Package contents:"
-        Get-ChildItem "release" | Format-Table Name, Length
-    
-    - name: Generate changelog
-      id: changelog
-      shell: bash
-      run: |
-        echo "Generating changelog..."
-        
-        # Get the last tag (excluding current)
-        LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-        
-        if [ -z "$LAST_TAG" ]; then
-          echo "No previous tag found, generating changelog from recent commits"
-          CHANGELOG=$(git log --pretty=format:"- %s" --no-merges | head -20)
-        else
-          echo "Generating changelog since last tag: $LAST_TAG"
-          CHANGELOG=$(git log ${LAST_TAG}..HEAD --pretty=format:"- %s" --no-merges)
-        fi
-        
-        # Handle empty changelog
-        if [ -z "$CHANGELOG" ]; then
-          CHANGELOG="- Initial release"
-        fi
-        
-        echo "CHANGELOG<<EOF" >> $GITHUB_OUTPUT
-        echo "$CHANGELOG" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-        
-        echo "LAST_TAG=$LAST_TAG" >> $GITHUB_OUTPUT
-    
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v1
-      with:
-        tag_name: ${{ steps.version.outputs.VERSION_TAG }}
-        name: Deimos ${{ steps.version.outputs.VERSION_TAG }}
-        body: |
-          **Full Changelog**: https://github.com/${{ github.repository }}/compare/${{ steps.changelog.outputs.LAST_TAG }}...${{ steps.version.outputs.VERSION_TAG }}
-        files: |
-          Deimos-${{ steps.version.outputs.VERSION_TAG }}.zip
-          dist/Deimos.exe
-          dist/Deimos.exe.sha256
-        draft: false
-        prerelease: ${{ contains(steps.version.outputs.VERSION_NUMBER, 'alpha') || contains(steps.version.outputs.VERSION_NUMBER, 'beta') || contains(steps.version.outputs.VERSION_NUMBER, 'rc') }}
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
-    # - name: Notify Discord
-    #   run: .\release_notify.ps1 -WebhookUrl "${{ secrets.DISCORD_WEBHOOK }}"
-    #   shell: pwsh
+      # TLS comes from rustls, so there is no OpenSSL or Security framework to
+      # wire up on any of these runners.
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-    - name: Notify Discord via PowerShell Script
-      shell: pwsh
-      working-directory: ${{ github.workspace }}
-      run: |
-        $ErrorActionPreference = "Stop"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="wizpatch-${{ needs.version.outputs.version }}-${{ matrix.target }}"
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "dist/$name.zip" "./target/${{ matrix.target }}/release/wizpatch.exe" > /dev/null
+          else
+            tar czf "dist/$name.tar.gz" -C "target/${{ matrix.target }}/release" wizpatch
+          fi
+          ls -l dist
 
-        $scriptPath = '.\scripts\release_notify.ps1'
-        if (-Not (Test-Path $scriptPath)) {
-          throw "release_notify.ps1 not found at $scriptPath"
-        }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
 
-        # Safely access environment variables
-        $webhookUrl = $env:DISCORD_WEBHOOK
-        $version = $env:VERSION
-        $versionTag = $env:VERSION_TAG
-        $repository = $env:REPOSITORY
-        $zipFile = $env:ZIP_FILE
-        $changelogUrl = $env:CHANGELOG_URL
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-        & $scriptPath `
-          -WebhookUrl $webhookUrl `
-          -VersionTag $versionTag `
-          -Repository $repository `
-          -ChangelogUrl $changelogUrl `
-      env:
-        DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        VERSION: ${{ steps.version.outputs.VERSION_NUMBER }}
-        VERSION_TAG: ${{ steps.version.outputs.VERSION_TAG }}
-        REPOSITORY: https://github.com/${{ github.repository }}
-        ZIP_FILE: Deimos-${{ steps.version.outputs.VERSION_TAG }}.zip
-        CHANGELOG_URL: https://github.com/${{ github.repository }}/compare/${{ steps.changelog.outputs.LAST_TAG }}...${{ steps.version.outputs.VERSION_TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
-
-    - name: Release Summary
-      shell: bash
-      run: |
-        echo "🎉 Release ${{ steps.version.outputs.VERSION_TAG }} completed successfully!"
-        echo "📦 Package: Deimos-${{ steps.version.outputs.VERSION_TAG }}.zip"
-        echo "🔗 Release URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.version.outputs.VERSION_TAG }}"
-        echo "📁 Package size: $(stat -c%s "Deimos-${{ steps.version.outputs.VERSION_TAG }}.zip") bytes"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          gh release create "v${{ needs.version.outputs.version }}" \
+            --title "v${{ needs.version.outputs.version }}" \
+            --generate-notes \
+            dist/*
