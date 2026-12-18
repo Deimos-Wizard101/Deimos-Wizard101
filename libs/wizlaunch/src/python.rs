@@ -16,6 +16,26 @@ fn prompt_save_account(py: Python<'_>, nickname: String) -> PyResult<()> {
     Ok(())
 }
 
+/// Save an account whose credentials were collected by the caller.
+///
+///  relies on the Windows CredUI dialog, which has no
+/// equivalent off Windows; there Deimos collects the fields in its own Qt dialog
+/// and calls this instead.
+#[pyfunction]
+fn save_account(
+    py: Python<'_>,
+    nickname: String,
+    username: String,
+    password: String,
+) -> PyResult<()> {
+    py.allow_threads(|| {
+        credential_store::write_credential(&nickname, &username, &password)?;
+        metadata::ensure_nickname(&nickname)?;
+        Ok::<(), VaultError>(())
+    })?;
+    Ok(())
+}
+
 #[pyfunction]
 fn delete_account(nickname: String) -> PyResult<()> {
     credential_store::delete_credential(&nickname)?;
@@ -133,6 +153,26 @@ fn get_nickname_by_gid(gid: u64) -> PyResult<Option<String>> {
 
 // ── Launch + login ─────────────────────────────────────────────────
 
+fn configured_steam(nickname: &str) -> Result<bool, VaultError> {
+    metadata::get_steam(nickname)?.ok_or_else(|| VaultError::LaunchFailed(format!(
+        "Account '{nickname}' is unconfigured; choose whether it launches in Steam mode"
+    )))
+}
+
+fn login_handle(handle: isize, username: &str, password: &str) -> Result<isize, VaultError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let pid = launcher::get_window_pid(handle);
+    let result = login::login_to_instance(handle, username, password);
+    launcher::enable_window(handle, true);
+    result?;
+    // Wine can replace its splash window while the game initializes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let handle = launcher::get_wizard_handles().into_iter()
+        .find(|h| launcher::get_window_pid(*h) == pid)
+        .ok_or_else(|| VaultError::LoginFailed("game window disappeared during login".into()))?;
+    Ok(handle)
+}
+
 #[pyfunction]
 #[pyo3(signature = (nickname, game_path, login_server=None, timeout_secs=30))]
 fn launch_instance(
@@ -143,28 +183,29 @@ fn launch_instance(
     timeout_secs: u64,
 ) -> PyResult<isize> {
     let login_server = login_server.unwrap_or_else(|| "login.us.wizard101.com:12000".to_string());
-    // Steam mode is a per-account setting; unconfigured accounts launch normally.
-    let steam = metadata::get_steam(&nickname)?.unwrap_or(false);
+    let steam = configured_steam(&nickname)?;
     py.allow_threads(|| {
         if steam {
             steam::ensure_steam_ready(steam::STEAM_LOGIN_TIMEOUT_SECS)?;
             steam::ensure_steam_appid(&game_path)?;
         }
 
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let before: std::collections::HashSet<isize> =
             launcher::get_wizard_handles().into_iter().collect();
 
-        launcher::launch_game(&game_path, &login_server, steam)?;
+        let _pid = launcher::launch_game(&game_path, &login_server, steam)?;
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let handle = launcher::wait_for_launch_handle(_pid, timeout_secs)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let handle = launcher::wait_for_new_handle(&before, timeout_secs)?;
 
         launcher::enable_window(handle, false);
         std::thread::sleep(std::time::Duration::from_secs(2));
 
         let (username, password) = credential_store::read_credential(&nickname)?;
-        login::login_to_instance(handle, &username, &password)?;
-
-        launcher::enable_window(handle, true);
+        let handle = login_handle(handle, &username, &password)?;
 
         Ok::<isize, VaultError>(handle)
     })
@@ -184,7 +225,7 @@ fn launch_instances(
     // Resolve per-account Steam mode up front so we can prepare Steam once.
     let mut steam_flags: Vec<bool> = Vec::with_capacity(nicknames.len());
     for nickname in &nicknames {
-        steam_flags.push(metadata::get_steam(nickname)?.unwrap_or(false));
+        steam_flags.push(configured_steam(nickname)?);
     }
     let any_steam = steam_flags.iter().any(|&s| s);
     py.allow_threads(|| {
@@ -196,30 +237,28 @@ fn launch_instances(
         let mut known: std::collections::HashSet<isize> =
             launcher::get_wizard_handles().into_iter().collect();
 
-        // Launch simultaneously: spawn EVERY client up front — regardless of Steam
-        // mode — so they all load in parallel (the slow part). Each account's Steam
-        // flag only affects the `-ST` spawn argument, which is known per-account, so
-        // there's no reason to serialize the modes. We record each spawned PID and,
-        // once its window appears, pair it back to the exact account by that PID (the
-        // client doesn't re-exec, so the window's owning process is the one we
-        // spawned). That keeps account↔window pairing exact even when a batch mixes
-        // Steam and non-Steam accounts.
-        //
-        // (The previous version processed one Steam-mode group at a time, fully
-        // launching + logging in group A before spawning group B — which serialized
-        // any mixed batch into back-to-back launches.)
+        // Spawn every client before waiting so mixed Steam/non-Steam batches load
+        // in parallel. Windows pairs by process ID; Wine's inherited launch token
+        // preserves that association even after the game reparents itself.
         let mut pid_to_nick: HashMap<u32, String> = HashMap::new();
         let mut spawn_order: Vec<String> = Vec::with_capacity(nicknames.len());
+        let mut spawn_error = None;
         for (nickname, &steam) in nicknames.iter().zip(steam_flags.iter()) {
             match launcher::launch_game(&game_path, &login_server, steam) {
                 Ok(pid) => {
                     pid_to_nick.insert(pid, nickname.clone());
                     spawn_order.push(nickname.clone());
                 }
-                Err(e) => eprintln!("Failed to spawn client '{nickname}': {e}"),
+                Err(e) => {
+                    eprintln!("Failed to spawn client '{nickname}': {e}");
+                    spawn_error = Some(e);
+                }
             }
         }
         let want = spawn_order.len();
+        if want == 0 {
+            if let Some(error) = spawn_error { return Err(error); }
+        }
 
         // Collect the new windows as clients finish loading (in parallel), pairing
         // each to its account by the spawning PID.
@@ -231,6 +270,9 @@ fn launch_instances(
                 if !known.insert(h) {
                     continue; // already seen (pre-existing or handled)
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let pid = launcher::get_launch_pid(h);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let pid = launcher::get_window_pid(h);
                 match pid_to_nick.remove(&pid) {
                     Some(nick) => {
@@ -247,6 +289,9 @@ fn launch_instances(
         // Fallback: if any window couldn't be matched by PID (unexpected — e.g. the
         // client re-execed), pair leftover windows to still-unmatched accounts in
         // spawn order so a launched client is never silently dropped.
+        // Wine may reparent clients; an unverified window must never receive
+        // another account's credentials based on the order windows appeared.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if handle_for_nick.len() < want && !leftover_handles.is_empty() {
             let mut leftovers = leftover_handles.into_iter();
             for nick in &spawn_order {
@@ -262,6 +307,14 @@ fn launch_instances(
             }
         }
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !pid_to_nick.is_empty() {
+            return Err(VaultError::LaunchTimeout(format!(
+                "No matching game windows for: {}. Check Proton/Wine startup output.",
+                pid_to_nick.values().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
+
         // Freeze input on every window, let them finish initializing (they've been
         // loading in parallel), then log each in. Login is a memory write (no window
         // focus), so any-order logins are safe.
@@ -273,8 +326,7 @@ fn launch_instances(
         let mut results = HashMap::new();
         for (nickname, handle) in handle_for_nick {
             let (username, password) = credential_store::read_credential(&nickname)?;
-            login::login_to_instance(handle, &username, &password)?;
-            launcher::enable_window(handle, true);
+            let handle = login_handle(handle, &username, &password)?;
             results.insert(nickname, handle);
         }
 
@@ -302,6 +354,7 @@ fn get_wizard_handles() -> PyResult<Vec<isize>> {
 pub fn wizlaunch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", "0.3.1")?;  // 0.3.1: spawn all clients up front (mixed Steam modes no longer serialize); pair windows to accounts by PID
     m.add_function(wrap_pyfunction!(prompt_save_account, m)?)?;
+    m.add_function(wrap_pyfunction!(save_account, m)?)?;
     m.add_function(wrap_pyfunction!(delete_account, m)?)?;
     m.add_function(wrap_pyfunction!(list_accounts, m)?)?;
     m.add_function(wrap_pyfunction!(reorder_accounts, m)?)?;

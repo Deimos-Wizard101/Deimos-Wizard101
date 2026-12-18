@@ -1,14 +1,12 @@
 pub mod errors;
 pub mod metadata;
 
-// The credential vault, launcher, in-client login, Steam, and the credential
-// dialog are Win32-backed. Off-Windows they compile to stubs (same API) so the
-// crate builds and imports on macOS/Linux — Deimos hooks an already-running
-// client; those features return clear "not supported on this platform" errors.
+// Windows retains its native implementations; Linux/macOS launch through Wine.
+// Other targets retain unsupported-platform stubs.
 #[cfg(windows)]
 pub mod credential_store;
 #[cfg(not(windows))]
-#[path = "credential_store_stub.rs"]
+#[path = "credential_store_keyring.rs"]
 pub mod credential_store;
 
 #[cfg(windows)]
@@ -19,19 +17,28 @@ pub mod credui;
 
 #[cfg(windows)]
 pub mod launcher;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "launcher_unix.rs"]
+pub mod launcher;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[path = "launcher_stub.rs"]
 pub mod launcher;
 
 #[cfg(windows)]
 pub mod login;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "login_unix.rs"]
+pub mod login;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[path = "login_stub.rs"]
 pub mod login;
 
 #[cfg(windows)]
 pub mod steam;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "steam_unix.rs"]
+pub mod steam;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[path = "steam_stub.rs"]
 pub mod steam;
 
