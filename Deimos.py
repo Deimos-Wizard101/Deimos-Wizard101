@@ -1891,7 +1891,8 @@ async def main():
             logger.error(
                 f"Failed to auto-hook vault-launched client (handle {handle}): {e}"
             )
-            # Unmanage it so the detection loop retries on a later tick.
+            # A failed hook needs an explicit retry, not another attempt every tick.
+            released_handles.add(handle)
             if handle in walker._managed_handles:
                 walker._managed_handles.remove(handle)
             if nc in walker.clients:
