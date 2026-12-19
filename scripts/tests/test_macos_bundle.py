@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 from pathlib import Path
 import plistlib
 import sys
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'macos'))
-from build_app import bundle_info
+from build_app import build_app, bundle_info
 from collect_wizwalker import collect_wizwalker
 from bundle_tools import check_portable, TEST_ID
 from test_updates import appcast, update_confirmed, SPARKLE_NS
@@ -18,6 +19,21 @@ from test_updates import appcast, update_confirmed, SPARKLE_NS
 
 class BundleTests(unittest.TestCase):
     key = base64.b64encode(bytes(range(32))).decode()
+
+    def test_build_prefers_apple_tools_but_keeps_selected_python(self):
+        with TemporaryDirectory() as directory:
+            with (patch('build_app.sys.platform', 'darwin'),
+                  patch('build_app.sys.version_info', (3, 13)),
+                  patch('build_app.sys.executable', '/nix/store/test-python/bin/python3'),
+                  patch('build_app.importlib.util.find_spec', return_value=object()),
+                  patch.dict(os.environ, {'PATH': '/nix/store/coreutils/bin:/custom/bin'}),
+                  patch('build_app.run', side_effect=RuntimeError('stop before build')) as command):
+                with self.assertRaisesRegex(RuntimeError, 'stop before build'):
+                    build_app(Path(directory), {}, Path(directory) / 'Sparkle')
+                self.assertEqual(command.call_args.args[0], '/nix/store/test-python/bin/python3')
+                self.assertEqual(command.call_args.kwargs['env']['PATH'],
+                                 '/usr/bin:/bin:/usr/sbin:/sbin:/nix/store/coreutils/bin:/custom/bin')
+                self.assertEqual(os.environ['PATH'], '/nix/store/coreutils/bin:/custom/bin')
 
     def test_wizwalker_discovery_does_not_import_and_keeps_extension_overlay(self):
         with TemporaryDirectory() as directory:

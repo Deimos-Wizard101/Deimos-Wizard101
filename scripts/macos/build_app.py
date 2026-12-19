@@ -48,6 +48,10 @@ def build_app(output, info, sparkle, identity='-'):
     config = output / 'bundle-info.json'
     config.write_text(json.dumps(info))
     env = os.environ.copy()
+    # PyInstaller invokes `arch -arm64` for isolated Python children. Nix's
+    # coreutils arch cannot do that; Apple tools must win PATH lookup while
+    # sys.executable keeps the selected Nix/venv Python and its dependencies.
+    env['PATH'] = os.pathsep.join(['/usr/bin', '/bin', '/usr/sbin', '/sbin', env.get('PATH', '')])
     env.update(DEIMOS_BUNDLE_INFO=str(config), DEIMOS_SIGN_IDENTITY=identity)
     run(sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
         '--distpath', output / 'dist', '--workpath', output / 'build',
