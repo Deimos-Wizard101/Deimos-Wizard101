@@ -10,6 +10,9 @@ import sys
 import threading
 import time
 import traceback
+if sys.platform == "darwin" and __name__ == "__main__" and not getattr(sys, "_deimos_launcher", False):
+    from src.macos_runtime import launch_signed
+    launch_signed(__file__, sys.argv[1:])
 if sys.platform == "win32":
     import winreg
 from typing import List
@@ -53,6 +56,8 @@ from src.paths import advance_dialog_path, decline_quest_path, play_button_path
 from src.questing import Quester
 from src.settings_manager import DeimosSettings
 from src import app_dirs
+from src.game_install import configure_game_install
+from src.startup import wait_for_client_or_close
 from src.sigil import Sigil
 from src.sprinty_client import SprintyClient
 
@@ -631,6 +636,13 @@ async def kill_tool(debug: bool):
 
 
 async def tool_finish():
+    global tool_status
+    tool_status = False
+    if "listener" in globals():
+        try:
+            await listener.stop()
+        except Exception as e:
+            logger.opt(exception=e).debug("hotkey listener shutdown error")
     # Restore the in-process resolution/resize asm hooks BEFORE closing clients.
     # They patch the game's own code and aren't tracked by the client's hook_handler,
     # so client.close() won't undo them — they must be uninstalled while the clients
@@ -641,7 +653,7 @@ async def tool_finish():
     except Exception as e:
         logger.opt(exception=e).debug("client_resizing shutdown error")
 
-    if not walker or len(walker.clients) == 0:
+    if "walker" not in globals() or not walker.clients:
         return
 
     alive_clients = [p for p in walker.clients if p.is_running()]
@@ -669,7 +681,6 @@ async def tool_finish():
             await p.body.write_scale(1.0)
         except Exception:
             pass
-    await listener.clear()
     for p in walker.clients:
         try:
             await asyncio.wait_for(p.close(), timeout=10.0)
@@ -679,11 +690,8 @@ async def tool_finish():
             pass
     # await walker.close()
     await asyncio.sleep(0)
-    global tool_status
-    tool_status = False
 
 
-@logger.catch()
 async def main():
     global tool_status
     global original_client_locations
@@ -2461,15 +2469,7 @@ async def main():
                 while True:
                     com = recv_queue.get_nowait()
                     match com.com_type:
-                        case deimosgui.GUICommandType.Close:
-                            if len(walker.clients) != 0:
-                                raise deimosgui.ToolClosedException
-                            os._exit(
-                                0
-                            )  # "Fuck you, you're getting terminated homeboy" - Slack
-                        case deimosgui.GUICommandType.AttemptedClose:
-                            if not walker.clients:
-                                os._exit(0)
+                        case deimosgui.GUICommandType.Close | deimosgui.GUICommandType.AttemptedClose:
                             raise deimosgui.ToolClosedException
                         case deimosgui.GUICommandType.CheckForUpdates:
                             asyncio.create_task(_check_for_updates(manual=True))
@@ -3588,8 +3588,8 @@ async def main():
                             nicknames, game_path = com.data
                             if not game_path:
                                 game_path = str(utils.get_wiz_install())
-                            else:
-                                utils.override_wiz_install_location(game_path)
+                            game_path = str(configure_game_install(game_path))
+                            utils.override_wiz_install_location(game_path)
                             # Filter out accounts already managed (hooked) by launch map or player_gid
                             already_managed = set(launched_account_map.values())
                             for c in walker.clients:
@@ -4323,7 +4323,8 @@ async def main():
             "Wizard101 client(s) detected. Hook clients from the Launcher tab."
         )
 
-    await hooking_logic()
+    if not await wait_for_client_or_close(hooking_logic(), gui_task):
+        return
     logger.debug("Ready. Hook clients from the Launcher tab.")
     global client_speeds
     client_speeds = {}
@@ -4458,6 +4459,9 @@ async def main():
         all_tasks["gui"] = gui_task
 
         while True:
+            if gui_task.done():
+                await gui_task
+                break
             pending = [t for t in all_tasks.values() if t is not None and not t.done()]
             if not pending:
                 break
@@ -4500,12 +4504,25 @@ async def main():
             if task is not None and not task.cancelled():
                 task.cancel()
 
-        await tool_finish()
-        # Signal GUI thread that unhooking is done so it can exit cleanly
+        await asyncio.gather(
+            *(t for t in all_tasks.values() if t is not None),
+            *(t for t in [combat_task, dialogue_task, sigil_task, questing_task,
+                         speed_task, auto_pet_task, bot_task] if t is not None),
+            return_exceptions=True,
+        )
+
+
+@logger.catch()
+async def run_backend():
+    try:
+        await main()
+    except deimosgui.ToolClosedException:
+        logger.info("Tool close triggered by user.")
+    finally:
         try:
+            await tool_finish()
+        finally:
             gui_send_queue.put(deimosgui.GUICommand(deimosgui.GUICommandType.Close))
-        except Exception:
-            pass
 
 
 def bool_to_string(input: bool):
@@ -4532,7 +4549,7 @@ if __name__ == "__main__":
     recv_queue = queue.Queue()
 
     # Run async backend in a background thread so the GUI can run on the main thread (required by Qt)
-    backend_thread = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
+    backend_thread = threading.Thread(target=lambda: asyncio.run(run_backend()), daemon=True)
     backend_thread.start()
 
     # Run GUI on the main thread (swap queue order: sending from window = receiving from backend)
@@ -4550,4 +4567,5 @@ if __name__ == "__main__":
         settings=settings,
     )
 
+    backend_thread.join()
     logger.remove(current_log)

@@ -81,6 +81,7 @@ fn main() -> ExitCode {
     let code = Python::with_gil(|py| -> ExitCode {
         let run = (|| -> PyResult<()> {
             let sys = py.import_bound("sys")?;
+            sys.setattr("_deimos_launcher", true)?;
             let sys_path = sys.getattr("path")?.downcast_into::<PyList>().unwrap();
 
             // Prepend PYTHONPATH entries (venv site-packages, Deimos dirs, zhol dir).
@@ -131,7 +132,11 @@ for _c in (getattr(sys, '_base_executable', None),
             let runpy = py.import_bound("runpy")?;
             let kwargs = pyo3::types::PyDict::new_bound(py);
             kwargs.set_item("run_name", "__main__")?;
-            runpy.call_method("run_path", (PyString::new_bound(py, &script),), Some(&kwargs))?;
+            runpy.call_method(
+                "run_path",
+                (PyString::new_bound(py, &script),),
+                Some(&kwargs),
+            )?;
             Ok(())
         })();
 
@@ -156,7 +161,12 @@ for _c in (getattr(sys, '_base_executable', None),
 
     // Finalize so atexit handlers run and C-level buffers flush before exit.
     unsafe {
-        pyo3::ffi::Py_FinalizeEx();
+        // prepare_freethreaded_python and the with_gil guard both release the
+        // GIL. CPython requires an attached main-thread state for finalization.
+        pyo3::ffi::PyGILState_Ensure();
+        if pyo3::ffi::Py_FinalizeEx() < 0 {
+            return ExitCode::FAILURE;
+        }
     }
     code
 }

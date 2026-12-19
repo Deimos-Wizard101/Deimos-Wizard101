@@ -4,10 +4,11 @@ import os
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QCheckBox, QLineEdit, QListWidget, QListWidgetItem, QDialog,
-    QSizePolicy, QFileDialog,
+    QSizePolicy, QFileDialog, QMessageBox,
 )
 from PyQt6.QtCore import Qt, QSize
 
+from src.game_install import find_game_install, configure_game_install
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import (
     centered_label, launcher_icon_btn, launcher_small_icon_btn,
@@ -444,19 +445,8 @@ def build_launcher_tab(ctx):
 
     # Resolve game path: saved setting > auto-detect
     _saved_path = ctx.settings.get_setting('game_path') if ctx.settings else None
-    _env_path = os.environ.get("WIZLAUNCH_GAME_PATH", "")
-    if _saved_path and os.path.isdir(_saved_path):
-        _resolved_path = _saved_path
-    elif _env_path and os.path.isdir(_env_path):
-        _resolved_path = _env_path
-    else:
-        _steam_path = r"C:\Program Files (x86)\Steam\steamapps\common\Wizard101"
-        _default_path = r"C:\ProgramData\KingsIsle Entertainment\Wizard101"
-        _resolved_path = ""
-        if os.path.isdir(_steam_path):
-            _resolved_path = _steam_path
-        elif os.path.isdir(_default_path):
-            _resolved_path = _default_path
+    _install = find_game_install(_saved_path)
+    _resolved_path = str(configure_game_install(_install)) if _install else ""
 
     game_path_input = QLineEdit(_resolved_path)
     game_path_input.setReadOnly(True)
@@ -478,7 +468,11 @@ def build_launcher_tab(ctx):
             if path:
                 # Qt returns forward slashes even on Windows; normalize to the
                 # platform's native separators before storing/handing to wizlaunch.
-                path = os.path.normpath(path)
+                try:
+                    path = str(configure_game_install(path))
+                except ValueError as exc:
+                    QMessageBox.warning(ctx.window, tl('game_path'), str(exc))
+                    return
                 path_input.setText(path)
                 game_path_input.setText(path)
                 if ctx.settings:

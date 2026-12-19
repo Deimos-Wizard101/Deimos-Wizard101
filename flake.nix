@@ -223,9 +223,20 @@
           nativeBuildInputs = [ python ];
           PYO3_PYTHON = "${python}/bin/python3";
           doCheck = false;
+          # Nix's automatic post-fixup signer replaces even valid signatures,
+          # discarding the debugger entitlement we need on the interpreter host.
+          darwinDontCodeSign = true;
           postFixup = ''
             /usr/bin/codesign --force --sign - \
               --entitlements $src/launcher.entitlements $out/bin/deimos-launcher
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            /usr/bin/codesign --verify --strict $out/bin/deimos-launcher
+            /usr/bin/codesign --display --entitlements - \
+              $out/bin/deimos-launcher > entitlements.plist
+            ${python}/bin/python3 -c 'import plistlib; assert plistlib.load(open("entitlements.plist", "rb")).get("com.apple.security.cs.debugger") is True'
+            ${python}/bin/python3 $src/tests/check_shutdown.py $out/bin/deimos-launcher
           '';
         };
 

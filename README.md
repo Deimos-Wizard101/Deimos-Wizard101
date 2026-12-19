@@ -5,6 +5,23 @@
 1. Be sure all your clients are logged onto the desired wizard.
 2. Run the ```Deimos.exe``` by double clicking it.
 
+### macOS (Apple Silicon)
+
+From the checkout, run `nix run`. Nix builds the Python environment and the
+signed native host needed to hook the game.
+
+Without Nix, install Python 3.13, Rust/Cargo and the Xcode command line tools,
+then run `python3.13 scripts/macos/run.py`. This creates `.venv-macos`, builds
+the native extensions and starts Deimos. After updating the checkout, use
+`python3.13 scripts/macos/run.py --setup` to refresh dependencies. Once set up,
+`.venv-macos/bin/python3 Deimos.py` also works; it enters the signed host
+automatically.
+
+Wizard101 bundles in `/Applications` or `~/Applications` and their bottles in
+Application Support are detected automatically. A custom location can be selected
+in the Launcher settings. Grant Deimos Input Monitoring and Accessibility when
+macOS requests them for hotkeys and mouse input.
+
 ## Hotkeys
 - Look in ```Deimos-config.ini``` to see what hotkeys are mapped.
 - Any change to the config will require a restart of the tool.
