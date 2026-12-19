@@ -323,6 +323,8 @@ fn launch_instances(
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !pid_to_nick.is_empty() {
+            #[cfg(target_os = "macos")]
+            launcher::log_launch_diagnostics();
             return Err(VaultError::LaunchTimeout(format!(
                 "No matching game windows for: {}. Detected game PIDs: {:?}. Check Proton/Wine startup output.",
                 pid_to_nick.values().cloned().collect::<Vec<_>>().join(", "),

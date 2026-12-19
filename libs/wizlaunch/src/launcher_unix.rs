@@ -210,12 +210,18 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
         .arg("-L")
         .arg(host)
         .arg(port)
-        .current_dir(bin)
+        .current_dir(&bin)
         .env(LAUNCH_TOKEN, &token)
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| VaultError::LaunchFailed(format!("starting game runtime: {e}")))?;
     let pid = child.id();
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "wizlaunch: wrapper PID {pid}, runtime {:?}, CrossOver={}, args {:?}, cwd {:?}, prefix {:?}",
+        cmd.get_program(), is_crossover_wrapper(Path::new(cmd.get_program())),
+        cmd.get_args().collect::<Vec<_>>(), bin, env::var_os("WIZLAUNCH_PREFIX")
+    );
     LAUNCHES
         .get_or_init(Default::default)
         .lock()
@@ -400,6 +406,29 @@ pub fn get_window_pid(handle: isize) -> u32 {
     return u32::try_from(handle).unwrap_or(0);
 }
 
+#[cfg(target_os = "macos")]
+fn mac_launch_token(pid: u32) -> Option<String> {
+    output("ps", &["eww", "-p", &pid.to_string(), "-o", "command="])
+        .split_whitespace()
+        .find_map(|item| item.strip_prefix(&format!("{LAUNCH_TOKEN}=")).map(str::to_owned))
+}
+
+#[cfg(target_os = "macos")]
+pub fn log_launch_diagnostics() {
+    let launches = LAUNCHES.get().and_then(|map| map.lock().ok().map(|map| map.clone()))
+        .unwrap_or_default();
+    for pid in game_pids().into_iter().chain(launches.values().copied()) {
+        let token = mac_launch_token(pid);
+        let identity = match token.as_ref() {
+            None => "absent",
+            Some(value) if launches.contains_key(value) => "recognized",
+            Some(_) => "unrecognized",
+        };
+        eprintln!("wizlaunch: PID {pid}, launch marker {identity}, process (pid ppid pgid executable): {}",
+            output("ps", &["-p", &pid.to_string(), "-o", "pid=,ppid=,pgid=,comm="]));
+    }
+}
+
 /// The launch wrapper's PID, for pairing only; memory and signals use the real PID.
 pub fn get_launch_pid(handle: isize) -> u32 {
     let pid = get_window_pid(handle);
@@ -416,12 +445,7 @@ pub fn get_launch_pid(handle: isize) -> u32 {
             })
         });
     #[cfg(target_os = "macos")]
-    let token = output("ps", &["eww", "-p", &pid.to_string(), "-o", "command="])
-        .split_whitespace()
-        .find_map(|item| {
-            item.strip_prefix(&format!("{LAUNCH_TOKEN}="))
-                .map(str::to_owned)
-        });
+    let token = mac_launch_token(pid);
     let launch_pid = token
         .as_ref()
         .and_then(|t| LAUNCHES.get()?.lock().ok()?.get(t).copied())
