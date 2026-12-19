@@ -18,6 +18,7 @@ against a client that isn't running.
 import functools
 import json
 import os
+import sys
 from pathlib import Path
 
 from loguru import logger
@@ -106,7 +107,7 @@ def read_revision() -> str:
     return (get_wiz_install() / "Bin" / "revision.dat").read_text().strip()
 
 
-def generate_type_dump(path: Path) -> Path:
+def generate_type_dump(path: Path, process=None) -> Path:
     """Dump the running client's type registry to ``path`` (atomic).
 
     V1 because katsuba's TypeList reads that shape; this resolver reads either.
@@ -119,13 +120,15 @@ def generate_type_dump(path: Path) -> Path:
         f"(one-time per client version, ~10-30s)"
     )
     try:
-        tree = wiztype.get_type_tree()
+        if sys.platform == "win32":
+            tree = wiztype.get_type_tree()
+        else:
+            from .type_dump_native import get_native_type_tree
+            tree = get_native_type_tree(process)
     except Exception as e:
         raise TypeDumpError(
             f"wiztype could not read the client's type tree "
-            f"({type(e).__name__}: {e}); a client recompile likely moved what its "
-            f"pattern scans for — upgrade wiztype "
-            f"(`uv lock --upgrade-package wiztype && uv sync`)"
+            f"({type(e).__name__}: {e})"
         ) from e
 
     tmp = path.with_suffix(".tmp")
@@ -135,7 +138,7 @@ def generate_type_dump(path: Path) -> Path:
 
 
 @functools.lru_cache(maxsize=1)
-def get_type_dump() -> TypeDump:
+def get_type_dump(process=None) -> TypeDump:
     explicit = os.environ.get("WIZWALKER_TYPE_DUMP")
     if explicit:
         return TypeDump(explicit)
@@ -148,6 +151,6 @@ def get_type_dump() -> TypeDump:
     cached = type_dump_path(version)
     if not cached.exists():
         # Needs a running client. One pull per client version, then never again.
-        generate_type_dump(cached)
+        generate_type_dump(cached, process)
 
     return TypeDump(cached)
