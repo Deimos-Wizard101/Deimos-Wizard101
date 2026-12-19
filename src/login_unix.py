@@ -12,6 +12,7 @@ import time
 import zhol
 
 LOGIN_PATTERN = "41 B1 01 45 33 C0 48 8D 55 CF 48 8B 0D"
+DEFAULT_LOGIN_WAIT = "600" if sys.platform == "darwin" else "180"
 HOOK_PATTERN = "?? ?? ?? ?? ?? ?? ?? 48 8B 01 ?? ?? ?? ?? ?? ?? ?? FF 50 70 84"
 
 
@@ -40,7 +41,7 @@ def login(pid, username, password):
         if instruction[0] not in (0x48, 0x49) or instruction[1] != 0x8B or instruction[2] & 0xC0 != 0x80 or instruction[2] & 7 == 4:
             raise RuntimeError("login hook instruction is not the expected base+disp32 load")
     # A window exists well before Proton finishes constructing the game client.
-    deadline = time.monotonic() + float(os.environ.get("WIZLAUNCH_CLIENT_WAIT", "180"))
+    deadline = time.monotonic() + float(os.environ.get("WIZLAUNCH_CLIENT_WAIT", DEFAULT_LOGIN_WAIT))
     while not any(process.read_bytes(data, 8)):
         if time.monotonic() >= deadline:
             raise RuntimeError("timed out waiting for the game client to initialize")
@@ -60,7 +61,7 @@ def login(pid, username, password):
         code += struct.pack("<Q", string)
         code += b"\x48\xb8" + struct.pack("<Q", data) + b"\x48\x8b\x08"
         code += b"\x48\xb8" + struct.pack("<Q", function) + b"\xff\xd0\x48\x83\xc4\x28\xc3"
-        if not process.rpc_via_hijack(site, bytes(code), 7, 0, int(os.environ.get("WIZLAUNCH_LOGIN_WAIT", "180")) * 1000):
+        if not process.rpc_via_hijack(site, bytes(code), 7, 0, int(os.environ.get("WIZLAUNCH_LOGIN_WAIT", DEFAULT_LOGIN_WAIT)) * 1000):
             raise RuntimeError("timed out waiting for the login dispatcher")
     finally:
         # Credentials need not remain in the scratch arena after dispatch.
