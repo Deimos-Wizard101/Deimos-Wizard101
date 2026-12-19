@@ -28,14 +28,29 @@ class WineGeometryBytecodeTests(unittest.TestCase):
             slots.append(slot)
             return ctypes.addressof(slot)
 
-        state = ctypes.create_string_buffer(100)
+        state = ctypes.create_string_buffer(104)
         position = ctypes.create_string_buffer(16)
+        nested = ctypes.c_uint64(0)
+        calls = ctypes.c_uint32(0)
         imports = {
             'GetActiveWindow': imported('xor eax, eax; ret'),
             'GetWindowInfo': imported('mov dword ptr [rdx+36], 0x50000; mov eax, 1; ret'),
             'SetWindowLongPtrA': imported('ret'),
             'AdjustWindowRectEx': imported('mov eax, 1; ret'),
             'SetWindowPos': imported(f'''
+                mov rax, {ctypes.addressof(calls)}
+                inc dword ptr [rax]
+                cmp dword ptr [rax], 1
+                jne recorded
+                push r8
+                push r9
+                sub rsp, 0x28
+                mov rax, {ctypes.addressof(nested)}
+                call [rax]
+                add rsp, 0x28
+                pop r9
+                pop r8
+              recorded:
                 mov rax, {ctypes.addressof(position)}
                 mov [rax], r8d
                 mov [rax+4], r9d
@@ -48,6 +63,7 @@ class WineGeometryBytecodeTests(unittest.TestCase):
             '''),
         }
         address = executable(_WINE_WINDOW_ASM.format(state=ctypes.addressof(state), **imports) + '\nret')
+        nested.value = address
         frame = ctypes.CFUNCTYPE(None)(address)
         try:
             struct.pack_into('<I', state, 0, 1)
@@ -63,6 +79,10 @@ class WineGeometryBytecodeTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from('<I', state, 80)[0], 0)
             self.assertEqual(struct.unpack_from('<I', state, 76)[0], 1)
             self.assertEqual(struct.unpack('<4i', position.raw), (148, 161, 3598, 794))
+            self.assertEqual(calls.value, 1)
+            self.assertEqual(struct.unpack_from('<I', state, 100)[0], 0)
+            frame()
+            self.assertEqual(calls.value, 1)
         finally:
             for block in blocks:
                 block.close()

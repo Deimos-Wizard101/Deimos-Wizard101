@@ -20,16 +20,22 @@ try:
     import wiztype
     from katsuba.op import (
         STATEFUL_FLAGS,
-        LazyList,
-        LazyObject,
         Serializer,
         SerializerOptions,
         TypeList,
     )
     from katsuba.wad import Archive
+    try:
+        from katsuba.op import LazyList, LazyObject
+    except ImportError:
+        # The published 0.7.3 wheels deserialize eagerly as list/Object; newer
+        # builds expose lazy containers with the same indexing interface.
+        from katsuba.op import Object as LazyObject
+        LazyList = list
 
     _PRECISE_AVAILABLE = True
-except Exception:  # pragma: no cover - import-time capability probe
+except Exception as exc:  # pragma: no cover - import-time capability probe
+    _PRECISE_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
     _PRECISE_AVAILABLE = False
 
 # WADs to search for a model whose asset path has no |Source| prefix.
@@ -429,7 +435,7 @@ class _Resolver:
     def _do_initialize(self) -> bool:
         try:
             if not _PRECISE_AVAILABLE:
-                raise RuntimeError("katsuba/kinif/wiztype not available")
+                raise RuntimeError(f"dependency import failed: {_PRECISE_IMPORT_ERROR}")
             install = Path(get_wiz_install())
             self._gamedata = install / "Data" / "GameData"
             revision = (install / "Bin" / "revision.dat").read_text().strip()
