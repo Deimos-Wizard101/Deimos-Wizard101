@@ -233,7 +233,8 @@
           doInstallCheck = true;
           installCheckPhase = ''
             /usr/bin/codesign --verify --strict $out/bin/deimos-launcher
-            /usr/bin/codesign --display --entitlements - \
+            # The default display format is human-readable DER, not a plist.
+            /usr/bin/codesign --display --entitlements - --xml \
               $out/bin/deimos-launcher > entitlements.plist
             ${python}/bin/python3 -c 'import plistlib; assert plistlib.load(open("entitlements.plist", "rb")).get("com.apple.security.cs.debugger") is True'
             ${python}/bin/python3 $src/tests/check_shutdown.py $out/bin/deimos-launcher
