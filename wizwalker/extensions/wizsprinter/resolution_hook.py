@@ -509,10 +509,12 @@ async def _window_imports(handler, names):
 # WndProc hook also captures the actual HWND, independent of keyboard focus.
 # Wine translates the Windows
 # sizing style to the native window manager; no compositor-specific IPC is used.
-# State: command:u32 (1=enable,2=restore,0=idle), original sizing bits:u32,
+# State: command:u32 (1=enable,2=restore,3=observe,0=idle), original sizing bits:u32,
 # HWND:u64, WINDOWINFO (60 bytes), captured:u32, geometry_pending:u32,
 # requested client rectangle x/y/width/height:i32, re-entry guard:u32.
 # SetWindowPos can synchronously re-enter this hook before geometry is acknowledged.
+# Enable sizing once: the game can restore its style during a mode change, and
+# fighting that on every frame repeatedly resizes the window and starves geometry.
 _WINE_WINDOW_ASM = """
     push rbx
     sub rsp, 0x80
@@ -553,6 +555,8 @@ have_window:
     mov [rbx+4], eax
     mov dword ptr [rbx+76], 1
  captured:
+    cmp dword ptr [rbx], 3
+    je geometry
     cmp dword ptr [rbx], 2
     je restore_style
     or r8d, 0x50000
@@ -591,11 +595,13 @@ have_window:
     xor edx, edx
     mov rax, 0x{SetWindowPos:x}
     call [rax]
-    jmp release_owner
  acknowledge:
     cmp dword ptr [rbx], 2
-    jne geometry
+    jne enabled
     mov dword ptr [rbx], 0
+    jmp release_owner
+ enabled:
+    mov dword ptr [rbx], 3
     jmp release_owner
  geometry:
     cmp dword ptr [rbx+80], 0
