@@ -97,14 +97,10 @@ fn is_crossover_wrapper(runner: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn configure_wine_launch(cmd: &mut Command, bin: &Path, token: &str) {
+fn configure_wine_launch(cmd: &mut Command, bin: &Path) {
     if is_crossover_wrapper(Path::new(cmd.get_program())) {
-        // CrossOver manages the child's environment and directory separately
-        // from the wrapper's. The pairing marker must reach the game itself.
-        cmd.arg("--env")
-            .arg(format!("{LAUNCH_TOKEN}={token}"))
-            .arg("--workdir")
-            .arg(bin);
+        // CrossOver manages the Windows working directory separately from the wrapper's.
+        cmd.arg("--workdir").arg(bin);
     }
 }
 
@@ -201,7 +197,13 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
         NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
     );
     #[cfg(target_os = "macos")]
-    configure_wine_launch(&mut cmd, &bin, &token);
+    {
+        use std::os::unix::process::CommandExt;
+        configure_wine_launch(&mut cmd, &bin);
+        // CrossOver strips the marker and reparents the game, but retains its group.
+        // Each parallel launch needs a separate group to keep account pairing exact.
+        cmd.process_group(0);
+    }
     cmd.arg(exe);
     if steam {
         cmd.arg("-ST");
@@ -226,9 +228,13 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .insert(token, pid);
+        .insert(token.clone(), pid);
     thread::spawn(move || {
         let _ = child.wait();
+        #[cfg(target_os = "macos")]
+        if let Some(launches) = LAUNCHES.get() {
+            launches.lock().unwrap().remove(&token);
+        }
     });
     Ok(pid)
 }
@@ -281,7 +287,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_crossover_receives_child_environment_and_directory() {
+    fn parallel_process_groups_pair_only_their_own_children() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::process::CommandExt;
+
+        let mut children = Vec::new();
+        for _ in 0..2 {
+            let mut wrapper = Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & game=$!; echo $game; read done; kill $game; wait"])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(wrapper.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            children.push((wrapper, line.trim().parse::<u32>().unwrap()));
+        }
+        let launches = HashMap::from([
+            ("first".to_string(), children[0].0.id()),
+            ("second".to_string(), children[1].0.id()),
+        ]);
+        let matches: Vec<_> = children.iter()
+            .map(|(wrapper, game)| (process_group_launch(*game, &launches), wrapper.id()))
+            .collect();
+        // Reap the fixtures even if a pairing assertion fails.
+        for (mut wrapper, _) in children {
+            writeln!(wrapper.stdin.take().unwrap(), "done").unwrap();
+            wrapper.wait().unwrap();
+        }
+        for (actual, expected) in matches {
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(process_group_launch(std::process::id(), &launches), 0);
+        assert_eq!(process_group_launch(0, &launches), 0);
+        assert_eq!(process_group_launch(u32::MAX, &launches), 0);
+    }
+
+    #[test]
+    fn bundled_crossover_receives_working_directory() {
         let root = env::temp_dir().join(format!(
             "wizlaunch-wrapper-{}-{}", std::process::id(),
             NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
@@ -290,13 +334,12 @@ mod tests {
         std::fs::create_dir_all(runner.parent().unwrap()).unwrap();
         std::fs::write(&runner, "#!/usr/bin/perl\nuse warnings;\nuse strict;\nuse CXUtils;\n").unwrap();
         let bin = root.join("bottle/drive_c/Program Files/Wizard101/Bin");
-        for token in ["100-1", "100-2"] {
+        {
             let mut cmd = Command::new(&runner);
-            configure_wine_launch(&mut cmd, &bin, token);
+            configure_wine_launch(&mut cmd, &bin);
             cmd.arg(bin.join(GAME_EXE)).args(["-L", "login.us.wizard101.com", "12000"]);
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
             assert_eq!(args, vec![
-                "--env".to_string(), format!("{LAUNCH_TOKEN}={token}"),
                 "--workdir".to_string(), bin.to_string_lossy().into_owned(),
                 bin.join(GAME_EXE).to_string_lossy().into_owned(),
                 "-L".to_string(), "login.us.wizard101.com".to_string(), "12000".to_string(),
@@ -305,7 +348,7 @@ mod tests {
         // A native Wine executable must not receive CrossOver-only options.
         std::fs::write(&runner, b"\xcf\xfa\xed\xfe").unwrap();
         let mut native = Command::new(&runner);
-        configure_wine_launch(&mut native, &bin, "100-3");
+        configure_wine_launch(&mut native, &bin);
         assert_eq!(native.get_args().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -406,11 +449,21 @@ pub fn get_window_pid(handle: isize) -> u32 {
     return u32::try_from(handle).unwrap_or(0);
 }
 
-#[cfg(target_os = "macos")]
-fn mac_launch_token(pid: u32) -> Option<String> {
-    output("ps", &["eww", "-p", &pid.to_string(), "-o", "command="])
-        .split_whitespace()
-        .find_map(|item| item.strip_prefix(&format!("{LAUNCH_TOKEN}=")).map(str::to_owned))
+#[cfg(any(target_os = "macos", test))]
+fn process_group_launch(pid: u32, launches: &HashMap<String, u32>) -> u32 {
+    unsafe extern "C" {
+        fn getpgid(pid: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return 0 };
+    if pid <= 0 {
+        return 0;
+    }
+    let group = unsafe { getpgid(pid) };
+    if group > 0 && launches.values().any(|launch| *launch == group as u32) {
+        group as u32
+    } else {
+        0
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -418,13 +471,8 @@ pub fn log_launch_diagnostics() {
     let launches = LAUNCHES.get().and_then(|map| map.lock().ok().map(|map| map.clone()))
         .unwrap_or_default();
     for pid in game_pids().into_iter().chain(launches.values().copied()) {
-        let token = mac_launch_token(pid);
-        let identity = match token.as_ref() {
-            None => "absent",
-            Some(value) if launches.contains_key(value) => "recognized",
-            Some(_) => "unrecognized",
-        };
-        eprintln!("wizlaunch: PID {pid}, launch marker {identity}, process (pid ppid pgid executable): {}",
+        let launch = process_group_launch(pid, &launches);
+        eprintln!("wizlaunch: PID {pid}, matched launch {launch}, process (pid ppid pgid executable): {}",
             output("ps", &["-p", &pid.to_string(), "-o", "pid=,ppid=,pgid=,comm="]));
     }
 }
@@ -445,7 +493,10 @@ pub fn get_launch_pid(handle: isize) -> u32 {
             })
         });
     #[cfg(target_os = "macos")]
-    let token = mac_launch_token(pid);
+    let launch_pid = LAUNCHES.get()
+        .and_then(|map| map.lock().ok().map(|map| process_group_launch(pid, &map)))
+        .unwrap_or(0);
+    #[cfg(target_os = "linux")]
     let launch_pid = token
         .as_ref()
         .and_then(|t| LAUNCHES.get()?.lock().ok()?.get(t).copied())

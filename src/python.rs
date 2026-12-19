@@ -242,7 +242,7 @@ fn launch_instances(
             launcher::get_wizard_handles().into_iter().collect();
 
         // Spawn every client before waiting so mixed Steam/non-Steam batches load
-        // in parallel. Windows pairs by process ID; Wine's inherited launch token
+        // in parallel. Windows pairs by process ID; Wine's launch identity
         // preserves that association even after the game reparents itself.
         let mut pid_to_nick: HashMap<u32, String> = HashMap::new();
         let mut spawn_order: Vec<String> = Vec::with_capacity(nicknames.len());
