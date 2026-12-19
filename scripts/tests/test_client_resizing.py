@@ -131,9 +131,11 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
             self.rect = (x - 8, y - 31, width + 16, height + 39)
 
         self.forcer.place_window = AsyncMock(side_effect=place)
-        self.forcer.window_info.return_value = (
-            (20, 30, 660, 1030), (28, 61, 652, 1022), 0x50000,
-        )
+        async def info():
+            x, y, width, height = self.rect
+            return ((x, y, x + width, y + height),
+                    (x + 8, y + 31, x + width - 8, y + height - 8), 0x50000)
+        self.forcer.window_info.side_effect = info
 
         async def mode_applied():
             self.rect = (20, 30, 656, 1039)
@@ -147,21 +149,25 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rect, (20, 30, 640, 1000))
         placements = self.forcer.place_window.await_count
         self.assertEqual(placements, 2)
-        # Delayed mode notifications and a later user drag must not rearm the
-        # mode/placement cycle, even when the sizes alternate for several ticks.
-        for size in ((640, 1000), (656, 1039), (1200, 600)):
+        # A completed user drag needs one new render size. The mode reset itself
+        # must not trigger an unbounded replay of account placement.
+        for index, size in enumerate(((800, 600), (1200, 600)), start=1):
             self.rect = (20, 30, *size)
-            for _ in range(4):
+            await self.manager.tick([self.client], True)
+            self.assertEqual(self.forcer.force.await_count, index)
+            for _ in range(10):
                 await self.manager.tick([self.client], True)
-        self.assertEqual(self.forcer.place_window.await_count, placements)
-        self.forcer.force.assert_awaited_once()
+            self.assertEqual(self.forcer.force.await_count, index + 1)
+            self.forcer.force.assert_awaited_with(size[0] - 16, size[1] - 39)
+            self.assertEqual(self.rect[2:], size)
+        self.assertEqual(self.forcer.place_window.await_count, placements + 2)
         self.assertEqual(self.manager._sizes[100], (1200, 600))
-        self.forcer.enable_sizing.assert_awaited_once()
+        self.assertEqual(self.forcer.enable_sizing.await_count, 3)
         resizing.correct_aspect.assert_awaited()
         # A fresh explicit account request is still actionable.
         await self.apply()
-        self.assertEqual(self.forcer.place_window.await_count, placements * 2)
-        self.assertEqual(self.forcer.force.await_count, 2)
+        self.assertEqual(self.forcer.place_window.await_count, placements * 2 + 2)
+        self.assertEqual(self.forcer.force.await_count, 4)
         resizing._native_client_sizes.pop(100, None)
 
     @patch.object(resizing.sys, 'platform', 'darwin')

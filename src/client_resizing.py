@@ -1016,8 +1016,8 @@ if sys.platform != "win32":
             if sys.platform == "darwin":
                 # A mode reset and SetWindowPos both generate Wine resize events.
                 # Feeding each result back into the other creates a resize loop.
-                # Release the override before restoring placement, then leave
-                # subsequent native resize events to the game's own handler.
+                # Release the override before restoring placement. Later manual
+                # resizes need a fresh backbuffer, but must not replay the saved layout.
                 await forcer.release()
                 await forcer.enable_sizing()
                 final_rect = await self._place_window(hwnd, target)
@@ -1070,10 +1070,7 @@ if sys.platform != "win32":
                         self._pending[hwnd] = (rect[2:], ticks)
                         if ticks >= _STABLE_TICKS:
                             self._targets[hwnd] = (*rect, *self._targets[hwnd][4:])
-                            if sys.platform == "darwin":
-                                self._sizes[hwnd] = rect[2:]
-                            else:
-                                self._applied.discard(hwnd)
+                            self._applied.discard(hwnd)
                             self._pending.pop(hwnd, None)
                     else:
                         self._pending.pop(hwnd, None)
