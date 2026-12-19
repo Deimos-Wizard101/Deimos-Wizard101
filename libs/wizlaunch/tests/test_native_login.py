@@ -1,4 +1,5 @@
 """Credential-buffer and dispatch checks without authenticating against a server."""
+import os
 import pathlib
 import runpy
 import struct
@@ -16,6 +17,7 @@ class Process:
         self.ambiguous = False
         self.instruction = b"\x49\x8b\x8d\xd8\0\0\0"
         self.command = None
+        self.timeout = None
 
     def module(self, name):
         return (0x140000000, 0x10000)
@@ -48,6 +50,7 @@ class Process:
     def rpc_via_hijack(self, site, code, orig_len, done, timeout):
         assert site == (0 if sys.platform == "darwin" else 0x140000200) and orig_len == 7
         assert code[:4] == b"\x48\x83\xec\x28" and code[-5:] == b"\x48\x83\xc4\x28\xc3"
+        self.timeout = timeout
         string = struct.unpack_from("<Q", code, 12)[0]
         pointer, reserved, length, capacity = struct.unpack("<QQQQ", self.memory[string])
         assert reserved == 0 and capacity == length
@@ -85,6 +88,19 @@ class NativeLoginTests(unittest.TestCase):
             self.login(123, "example", "test-only")
         self.assertEqual(self.process.command, b"login example test-only")
         self.assertEqual(len(self.process.freed), 2)
+
+    def test_platform_timeout_defaults_and_override(self):
+        path = pathlib.Path(__file__).parents[1] / "src/login_unix.py"
+        backend = types.SimpleNamespace(Process=types.SimpleNamespace(open=lambda pid: self.process))
+        for platform, seconds in [("darwin", 600), ("linux", 180)]:
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                 patch.dict(sys.modules, zhol=backend), patch.dict(os.environ, {}, clear=True):
+                login = runpy.run_path(str(path))["login"]
+                login(123, "example", "test-only")
+                self.assertEqual(self.process.timeout, seconds * 1000)
+                with patch.dict(os.environ, WIZLAUNCH_LOGIN_WAIT="42"):
+                    login(123, "example", "test-only")
+                    self.assertEqual(self.process.timeout, 42000)
 
     def test_ambiguous_pattern_does_not_write_memory(self):
         self.process.ambiguous = True
