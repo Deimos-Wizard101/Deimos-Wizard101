@@ -23,20 +23,21 @@ class CombatCard:
         self._spell_window = spell_window
 
     async def _wait_cards_below(
-        self, cards_len_before: int, *, timeout: float = 10.0
+        self, cards_len_before: int, *, timeout: float = 2.0
     ):
         """Wait until the hand drops below `cards_len_before` (the cast/discard
         registered). Bounded: a click that didn't land must not hang combat
         forever — on timeout we log and return so the round can continue."""
         deadline = asyncio.get_event_loop().time() + timeout
-        while len(await self.combat_handler.get_cards()) > cards_len_before:
+        while await self.combat_handler.get_num_card_windows() >= cards_len_before:
             if asyncio.get_event_loop().time() > deadline:
                 logger.warning(
                     "card cast/discard: hand size didn't drop within "
-                    f"{timeout}s — the click likely didn't register; continuing"
+                    f"{timeout}s — action not confirmed"
                 )
-                return
+                return False
             await asyncio.sleep(0.1)
+        return True
 
     # TODO: add checks before casting
     async def cast(
@@ -53,9 +54,12 @@ class CombatCard:
             target: Card, Member, or None if there is no target
             sleep_time: How long to sleep after enchants and between multicasts or None for no sleep
             debug_paint: If the card should be highlighted before clicking
+
+        Card-target casts return True once the hand changes, or False on timeout.
+        Other casts retain their existing None result.
         """
         if isinstance(target, CombatCard):
-            cards_len_before = len(await self.combat_handler.get_cards())
+            cards_len_before = await self.combat_handler.get_num_card_windows()
 
             await self.combat_handler.client.mouse_handler.click_window(
                 self._spell_window
@@ -64,13 +68,8 @@ class CombatCard:
             if sleep_time is not None:
                 await asyncio.sleep(sleep_time)
 
-            await self.combat_handler.client.mouse_handler.set_mouse_position_to_window(
-                target._spell_window
-            )
-
-            if sleep_time is not None:
-                await asyncio.sleep(sleep_time)
-
+            # click_window reads the current rectangle and moves the pointer;
+            # a separate hover/sleep duplicates that work.
             if debug_paint:
                 await target._spell_window.debug_paint()
 
@@ -79,11 +78,14 @@ class CombatCard:
             )
 
             # wait until card number goes down
-            await self._wait_cards_below(cards_len_before)
+            if not await self._wait_cards_below(cards_len_before):
+                return False
 
-            # wiz can't keep up with how fast we can cast
+            # Let the remaining slots recenter before the caller reads the new
+            # hand. Their spell identities and rectangles may both have changed.
             if sleep_time is not None:
                 await asyncio.sleep(sleep_time)
+            return True
 
         elif target is None:
             await self.combat_handler.client.mouse_handler.click_window(
@@ -134,16 +136,18 @@ class CombatCard:
         Args:
             sleep_time: Time to sleep after discard or None to not
         """
-        cards_len_before = len(await self.combat_handler.get_cards())
+        cards_len_before = await self.combat_handler.get_num_card_windows()
         await self.combat_handler.client.mouse_handler.click_window(
             self._spell_window, right_click=True
         )
 
         # wait until card number goes down
-        await self._wait_cards_below(cards_len_before)
+        if not await self._wait_cards_below(cards_len_before):
+            return False
 
         if sleep_time is not None:
             await asyncio.sleep(sleep_time)
+        return True
 
     # TODO: 2.0 rename get_* effects to just attr name i.e async def graphical_spell
     async def get_graphical_spell(

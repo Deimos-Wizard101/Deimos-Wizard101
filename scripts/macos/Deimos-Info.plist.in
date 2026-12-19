@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Info.plist template for Deimos.app. build_app.sh substitutes @VERSION@ and
+     @SU_PUBLIC_ED_KEY@. The Sparkle keys (SU*) drive the native-Mac updater:
+       - SUFeedURL         : the appcast feed (points at the published appcast.xml)
+       - SUPublicEDKey     : base64 EdDSA public key; Sparkle verifies every
+                             update's signature against it (from `generate_keys`)
+       - CFBundleVersion / CFBundleShortVersionString : current version Sparkle
+                             compares against the appcast's sparkle:version
+     A stable CFBundleIdentifier also makes macOS TCC permission grants (Input
+     Monitoring / Accessibility) persist across rebuilds — fixing the re-grant
+     gotcha the launcher README notes. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Deimos</string>
+    <key>CFBundleDisplayName</key>
+    <string>Deimos</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.slackaduts.deimos</string>
+    <key>CFBundleExecutable</key>
+    <string>deimos-launcher</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- Deimos manages its own windows; it is a regular foreground app. -->
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+
+    <!-- ---- Sparkle ---- -->
+    <key>SUFeedURL</key>
+    <string>https://raw.githubusercontent.com/Deimos-Wizard101/Deimos-Wizard101/main/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>@SU_PUBLIC_ED_KEY@</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <!-- Updates are EdDSA-signed; no Apple code-signing/notarization is required
+         for Sparkle to accept them (the app itself is ad-hoc signed today). -->
+    <key>SUAllowsAutomaticUpdates</key>
+    <true/>
+</dict>
+</plist>

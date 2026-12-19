@@ -126,7 +126,7 @@ jobs:
 
     - name: Compile check
       shell: bash
-      run: uv run --group dev python -m compileall -q Deimos.py src
+      run: uv run --group dev python -m compileall -q Deimos.py src libs
 
     - name: Build update helper (Rust)
       shell: bash
@@ -234,6 +234,11 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
         echo "LAST_TAG=$LAST_TAG" >> $GITHUB_OUTPUT
+
+    # Check after building so stale subtrees block publication, not compilation.
+    - name: Require current library subtrees
+      shell: bash
+      run: uv run --no-sync python scripts/check_subtrees.py
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v1

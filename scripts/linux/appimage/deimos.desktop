@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Deimos
+Comment=Wizard101 automation tool
+Exec=AppRun
+Icon=deimos
+Categories=Game;Utility;
+Terminal=false

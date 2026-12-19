@@ -2,9 +2,9 @@
 # Run Deimos natively on Linux (no Wine), against a Proton-hosted client.
 #
 # Runs under a nix-shell that puts the Qt/numpy/shapely native libs on
-# LD_LIBRARY_PATH, NOT under steam-run: steam-run's user-namespace sandbox
-# blocks reading the game client's /proc/<pid>/mem (cross-process), which the
-# memory hooks need. nix-shell sets the env without sandboxing, so /proc works.
+# LD_LIBRARY_PATH, NOT under steam-run: Deimos must remain in the parent user
+# namespace to read clients launched in its user's child namespaces, including
+# after restarting Deimos. nix-shell sets the env without sandboxing.
 #
 # Needs: native extensions (zhol/kinif/wizlaunch) in $PYDIR, the Python 3.13
 # venv in $DVENV with Deimos' deps, and the game client already running.
@@ -33,6 +33,9 @@ if [ -z "${_DEIMOS_INPUT_REEXEC:-}" ] && ! id -nG | tr ' ' '\n' | grep -qx input
             ;;
     esac
 fi
+
+# Proton's runner uses /usr/bin/env python3.
+export PATH="$DVENV/bin:$PATH"
 
 export PYTHONPATH="$REPO/src/linux_backend:$PYDIR:$REPO/libs/wizwalker:$REPO/libs/wizsprinter"
 export WIZLAUNCH_GAME_PATH="${WIZLAUNCH_GAME_PATH:-$HOME/.local/share/Steam/steamapps/common/Wizard101}"

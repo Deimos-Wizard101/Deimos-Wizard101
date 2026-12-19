@@ -52,6 +52,7 @@ from src.gui_inputs import param_input, trunc
 from src.paths import advance_dialog_path, decline_quest_path, play_button_path
 from src.questing import Quester
 from src.settings_manager import DeimosSettings
+from src import app_dirs
 from src.sigil import Sigil
 from src.sprinty_client import SprintyClient
 
@@ -141,7 +142,7 @@ gui_font_size = 9
 use_team_up = False
 buy_potions = True
 client_resizing = True
-chained_teleport = False
+chained_teleport = True
 client_to_follow = None
 client_to_boost = None
 questing_friend_tp = False
@@ -194,8 +195,9 @@ async def _apply_account_window_config(client, handle, nick):
         x, y, w, h, rw, rh, locked, borderless = cfg
         # Route through the manager so it reuses its single per-client forcer
         # (a second setMode hook would race the resize loop's forcer and fail).
-        await client_resizing_manager.apply_account_window(
-            client, handle, x, y, w, h, rw, rh, locked, borderless)
+        if not await client_resizing_manager.apply_account_window(
+                client, handle, x, y, w, h, rw, rh, locked, borderless):
+            raise RuntimeError("Game window is not available for placement")
         logger.info(
             f"Applied window config to '{nick}': window {w}x{h}, res {rw}x{rh} @ ({x},{y})"
             f"{', borderless' if borderless else ''}.")
@@ -347,6 +349,19 @@ async def _check_for_updates(manual: bool = False):
     update is found).
     """
     global available_release
+
+    # macOS updates go through Sparkle (native appcast + EdDSA-signed .app
+    # updates), not the Windows GitHub-exe flow below. Sparkle shows its own UI,
+    # so nothing is routed through the GUI queue. A dev run (plain Deimos.py, no
+    # embedded framework) no-ops gracefully.
+    if sys.platform == "darwin":
+        from src import macos_sparkle
+
+        if not macos_sparkle.started():
+            macos_sparkle.start()
+        if manual:
+            macos_sparkle.check_for_updates()
+        return
 
     if not updater.is_frozen():
         logger.debug("Update check skipped — not running as a frozen build.")
@@ -555,7 +570,7 @@ async def navmap_teleport(
     # collision-valid point and walks any remaining gap to a walk-reachable target.
     async def client_navmap_teleport(client: Client, xyz: XYZ = None):
         if not xyz:
-            xyz = await client.quest_position.position()
+            xyz = await client.calescent_tracker_position.position() if await client.is_calescent_tracker_active() else await client.quest_position.position()
         await collision_tp(client, xyz)
 
     if debug:
@@ -3523,11 +3538,18 @@ async def main():
                             )
 
                         case deimosgui.GUICommandType.SaveAccount:
-                            nickname, steam = com.data
+                            nickname, steam, creds = com.data
                             try:
-                                await asyncio.to_thread(
-                                    wizlaunch.prompt_save_account, nickname
-                                )
+                                if creds is None:
+                                    # Windows: the OS CredUI dialog collects them.
+                                    await asyncio.to_thread(
+                                        wizlaunch.prompt_save_account, nickname
+                                    )
+                                else:
+                                    username, password = creds
+                                    await asyncio.to_thread(
+                                        wizlaunch.save_account, nickname, username, password
+                                    )
                                 # Persist the per-account Steam-mode choice so the
                                 # entry is fully configured (and validates clean).
                                 wizlaunch.set_account_steam(nickname, bool(steam))
@@ -3703,7 +3725,7 @@ async def main():
                                     # jumps patched into the game = dangling jump =
                                     # crash. Must happen before c.close().
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -3737,8 +3759,13 @@ async def main():
                                 _send_hooked_clients_update()
                                 continue
                             # Create client, assign title, hook, init
+                            try:
+                                nc = walker.client_cls(handle)
+                            except Exception as e:
+                                logger.error(f"Cannot open client (handle {handle}): {e}")
+                                _send_hooked_clients_update()
+                                continue
                             walker._managed_handles.append(handle)
-                            nc = walker.client_cls(handle)
                             walker.clients.append(nc)
                             existing_nums = set()
                             for c in walker.clients:
@@ -3787,7 +3814,7 @@ async def main():
                                     # close() clears the codecave (dangling jump =
                                     # crash, even briefly before the process dies).
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -3820,7 +3847,7 @@ async def main():
                                     # close() clears the codecave (dangling jump =
                                     # crash, even briefly before the process dies).
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -4222,7 +4249,9 @@ async def main():
         try:
             while True:
                 try:
-                    await client_resizing_manager.tick(walker.clients, client_resizing)
+                    ready_clients = [c for c in walker.clients
+                                     if c.window_handle not in _hooking_in_progress]
+                    await client_resizing_manager.tick(ready_clients, client_resizing)
                 except Exception as e:
                     logger.opt(exception=e).debug("client_resizing tick error")
                 await asyncio.sleep(0.3)
@@ -4489,7 +4518,10 @@ def bool_to_string(input: bool):
 
 if __name__ == "__main__":
     current_log = logger.add(
-        f"logs/{tool_name} - {generate_timestamp()}.log",
+        # Absolute, under the per-user data dir: a relative "logs/" resolves
+        # against the cwd, which is read-only in a packaged build (Nix store,
+        # mounted AppImage) and aborts startup.
+        app_dirs.data_dir() / "logs" / f"{tool_name} - {generate_timestamp()}.log",
         encoding="utf-8",
         enqueue=True,
         backtrace=True,

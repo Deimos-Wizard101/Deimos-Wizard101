@@ -10,6 +10,7 @@ from loguru import logger
 from shapely.affinity import affine_transform, rotate, scale, translate
 from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.ops import unary_union
+from wizwalker.memory.type_dump import generate_type_dump, type_dump_path
 from wizwalker.utils import get_wiz_install
 
 # katsuba + kinif + wiztype are best-effort: if any is missing we degrade to
@@ -280,11 +281,20 @@ def _client_version(revision: str) -> str:
 
 
 def _typelist_cache_path(key: str) -> Path:
-    """Writable katsuba TypeList location (alongside Deimos settings), keyed by ``key`` (the
-    client version, e.g. ``Wizard_1_610`` — see ``_client_version``)."""
+    """Writable katsuba TypeList location, keyed by ``key`` (the client version, e.g.
+    ``Wizard_1_610`` — see ``_client_version``).
+
+    Shared with wizwalker's offset resolver: one generated dump serves both katsuba's
+    TypeList here and member-name offset lookups there.
+    """
+    return type_dump_path(key)
+
+
+def _legacy_typelist_dir() -> Path:
+    """Pre-move cache location. Still read so an existing install doesn't re-pull."""
     appdata = os.environ.get("APPDATA", "")
     base = Path(appdata) / "Deimos" if appdata else Path(os.getcwd())
-    return base / "types" / (key.replace(".", "_") + ".json")
+    return base / "types"
 
 
 def _typelist_is_loadable(path: Path) -> bool:
@@ -303,23 +313,11 @@ def _dump_type_list(revision: str, path: Path) -> None:
     wiztype can't read the client's type tree — that means the client was patched
     and wiztype's memory signature is stale, which a re-dump cannot fix.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     logger.info(
         f"[entity_collision] pulling a fresh type dump for revision {revision} "
         f"from the running client via wiztype (one-time, ~10-30s)"
     )
-    try:
-        tree = wiztype.get_type_tree()
-    except Exception as e:
-        raise RuntimeError(
-            f"wiztype could not read the client's type tree "
-            f"({type(e).__name__}: {e}); the client was likely patched and wiztype's "
-            f"memory signature is stale — upgrade wiztype "
-            f"(`uv lock --upgrade-package wiztype && uv sync`)"
-        ) from e
-    tmp = path.with_suffix(".tmp")
-    wiztype.JsonTypeDumperV1(tree).dump(tmp, indent=None)
-    tmp.replace(path)
+    generate_type_dump(path)
     logger.info(
         f"[entity_collision] type list cached at {path} "
         f"({path.stat().st_size // (1024 * 1024)} MB)"
@@ -465,14 +463,15 @@ class _Resolver:
         build of a version shares one type tree, so any is a valid source. With ``version=None``,
         every cached dump regardless of version (the cross-version resilience fallback). Corrupt or
         half-written files are dropped by the cheap loadable probe."""
-        d = _typelist_cache_path(version or "_").parent
-        try:
-            files = [p for p in d.glob("*.json")
-                     if (version is None
-                         or p.stem == version or p.stem.endswith("_" + version))
-                     and _typelist_is_loadable(p)]
-        except Exception:
-            return []
+        files = []
+        for d in (type_dump_path(version or "_").parent, _legacy_typelist_dir()):
+            try:
+                files += [p for p in d.glob("*.json")
+                          if (version is None
+                              or p.stem == version or p.stem.endswith("_" + version))
+                          and _typelist_is_loadable(p)]
+            except Exception:
+                continue
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files
 

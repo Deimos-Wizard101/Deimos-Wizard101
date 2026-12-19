@@ -47,8 +47,13 @@ class Window(PropertyClass):
         rect = await self.window_rectangle()
 
         parent_rects = []
-        for parent in await self.get_parents():
-            parent_rects.append(await parent.window_rectangle())
+        parent = await self.read_value_from_offset(136, Primitive.int64)
+        while parent:
+            # Read each ancestor's link and rectangle together, freshly on every
+            # click: enchanting recenters the hand and can reparent its windows.
+            layout = await self.read_bytes(parent + 136, 40)
+            parent = struct.unpack_from("<q", layout)[0]
+            parent_rects.append(Rectangle(*struct.unpack_from("<4i", layout, 24)))
 
         ui_scale = await self.hook_handler.client.render_context.ui_scale()
 
@@ -176,7 +181,8 @@ class Window(PropertyClass):
             return ""
 
         base_address = await self.read_base_address() + offset
-        string_len = await self.read_typed(base_address + 16, Primitive.int32)
+        header = await self.read_bytes(base_address, 20)
+        string_len = struct.unpack_from("<i", header, 16)[0]
         if string_len == 0:
             return ""
 
@@ -185,7 +191,7 @@ class Window(PropertyClass):
 
         # this is a guess, but it seems like its awlways a pointer regardless of length
 
-        string_address = await self.read_typed(base_address, Primitive.int64)
+        string_address = struct.unpack_from("<q", header)[0]
 
         try:
             return (await self.read_bytes(string_address, string_len)).decode("utf-16")

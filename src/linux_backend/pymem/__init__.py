@@ -5,6 +5,7 @@ runs on native Linux against a Proton-hosted client. Only the surface wizwalker
 uses is implemented.
 """
 import zhol
+from pathlib import Path
 
 from . import exception, memory, process, ressources  # noqa: F401
 
@@ -22,8 +23,21 @@ class Pymem:
             raise NotImplementedError("open by name is unused; use open_process_from_id")
 
     def open_process_from_id(self, process_id):
+        try:
+            handle = zhol.Process.open(process_id)
+        except RuntimeError as exc:
+            if "Permission denied" not in str(exc):
+                raise
+            try:
+                scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_text().strip()
+            except OSError:
+                scope = "unknown"
+            message = f"Cannot access game process {process_id}: permission denied."
+            if scope == "1":
+                message += " Relaunch the game through Deimos, then retry."
+            raise exception.ProcessError(message) from exc
         self.process_id = process_id
-        self.process_handle = zhol.Process.open(process_id)
+        self.process_handle = handle
         return self.process_handle
 
     def read_bytes(self, address, length):

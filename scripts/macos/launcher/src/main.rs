@@ -23,14 +23,59 @@ use std::process::ExitCode;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 
+/// Bundle mode: when launched as `Deimos.app`'s executable, LaunchServices passes
+/// no script arg and no PYTHONPATH. Resolve `Deimos.py` and the interpreter/paths
+/// from inside the bundle, relative to this executable
+/// (`Deimos.app/Contents/MacOS/deimos-launcher`). Returns the script path, or None
+/// if this isn't a bundle (a plain dev invocation). Sets PYTHONHOME (before Python
+/// init) and prepends the bundle dirs to PYTHONPATH (consumed by the seeding below).
+fn bundle_resolve() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?; // MacOS/ -> Contents/
+    let res = contents.join("Resources");
+    let app = res.join("app");
+    let script = app.join("Deimos.py");
+    if !script.exists() {
+        return None;
+    }
+    // Embedded interpreter (PYTHONHOME must be set before Python initialises).
+    let home = res.join("python");
+    if home.exists() {
+        std::env::set_var("PYTHONHOME", &home);
+    }
+    let parts = [
+        app.clone(),
+        app.join("src/linux_backend"),
+        app.join("libs/wizwalker"),
+        app.join("libs/wizsprinter"),
+        res.join("py"),
+    ];
+    let joined = parts
+        .iter()
+        .filter(|p| p.exists())
+        .filter_map(|p| p.to_str().map(String::from))
+        .collect::<Vec<_>>()
+        .join(":");
+    let existing = std::env::var("PYTHONPATH").unwrap_or_default();
+    let full = if existing.is_empty() {
+        joined
+    } else {
+        format!("{joined}:{existing}")
+    };
+    std::env::set_var("PYTHONPATH", full);
+    script.to_str().map(String::from)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
+    let (script, script_args) = if args.len() >= 2 {
+        (args[1].clone(), args[2..].to_vec())
+    } else if let Some(s) = bundle_resolve() {
+        (s, Vec::new())
+    } else {
         eprintln!("usage: deimos-launcher <script.py> [args...]");
         return ExitCode::from(2);
-    }
-    let script = args[1].clone();
-    let script_args = args[2..].to_vec();
+    };
 
     pyo3::prepare_freethreaded_python();
     let code = Python::with_gil(|py| -> ExitCode {

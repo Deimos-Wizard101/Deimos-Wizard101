@@ -73,7 +73,7 @@ jobs:
 
     - name: Compile check
       shell: bash
-      run: uv run --group dev python -m compileall -q Deimos.py src
+      run: uv run --group dev python -m compileall -q Deimos.py src libs
 
     # The Rust helpers are built explicitly, mirroring release.yml. Deimos.spec
     # also invokes cargo, but tolerates a failure so local builds still work --

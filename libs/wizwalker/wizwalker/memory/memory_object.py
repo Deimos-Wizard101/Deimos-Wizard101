@@ -174,19 +174,21 @@ class MemoryObject(MemoryReader):
         await self.write_wide_string(base_address + offset, string, encoding)
 
     async def read_string(self, address: int, encoding: str = "utf-8") -> str:
-        string_len = await self.read_typed(address + 16, Primitive.int32)
+        header = await self.read_bytes(address, 20)
+        string_len = struct.unpack_from("<i", header, 16)[0]
 
         if not 1 <= string_len <= MAX_STRING:
             return ""
 
         # strings larger than 16 bytes are pointers
         if string_len >= 16:
-            string_address = await self.read_typed(address, Primitive.int64)
+            string_address = struct.unpack_from("<q", header)[0]
+            string_bytes = await self.read_bytes(string_address, string_len)
         else:
-            string_address = address
+            string_bytes = header[:string_len]
 
         try:
-            return (await self.read_bytes(string_address, string_len)).decode(encoding)
+            return string_bytes.decode(encoding)
         except UnicodeDecodeError:
             return ""
 
@@ -288,8 +290,10 @@ class MemoryObject(MemoryReader):
     async def read_shared_vector(
         self, offset: int, *, max_size: int = 1000
     ) -> List[int]:
-        start_address = await self.read_value_from_offset(offset, Primitive.int64)
-        end_address = await self.read_value_from_offset(offset + 8, Primitive.int64)
+        base_address = await self.read_base_address()
+        start_address, end_address = struct.unpack(
+            "<qq", await self.read_bytes(base_address + offset, 16)
+        )
         size = end_address - start_address
 
         element_number = size // 16
@@ -512,6 +516,11 @@ class PropertyClass(MemoryObject):
 
     async def read_type_name(self) -> str:
         vtable = await self.read_value_from_offset(0, Primitive.int64)
+        # Objects/slots can be reused, so always read their current vtable. Only
+        # the class metadata behind it is immutable for this client lifetime.
+        cache = self.hook_handler._type_name_cache
+        if vtable in cache:
+            return cache[vtable]
         # first function
         get_class_name = await self.read_typed(vtable, Primitive.int64)
         # sometimes is a function with a jmp, sometimes just a body pointer
@@ -535,4 +544,7 @@ class PropertyClass(MemoryObject):
 
         # some of the class names can be quite long
         # i.e ClientShadowCreatureLevelTransitionCinematicAction
-        return await self.read_null_terminated_string(type_name_addr, 60)
+        name = await self.read_null_terminated_string(type_name_addr, 60)
+        if name:
+            cache[vtable] = name
+        return name

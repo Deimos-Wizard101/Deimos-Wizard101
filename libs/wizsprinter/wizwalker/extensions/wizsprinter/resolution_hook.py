@@ -24,13 +24,19 @@ manager's pending byte. The engine runs its own full apply on the game thread
 projection) is corrected separately via the CamView frustum (see Deimos client
 resizing) since it derives from the frustum, not the backbuffer.
 """
+import asyncio
 import struct
+import sys
 
 from wizwalker.memory.hooks import SimpleHook
 from wizwalker.memory.memory_reader import Primitive
 
 # Video-manager field offsets (this build of WizardGraphicalClient.exe).
-MGR_PENDING_FLAG_OFF = 0x2229B  # byte: non-zero => apply pending video mode
+# The processor function polls `cmp byte [this+OFF],0` at entry and clears it with
+# `mov byte [this+OFF],0` after applying — that's how this offset is re-derived per
+# build (it drifts as the struct changes: 0x2229b on the 2026-06 build, 0x222a3 on
+# r814353).
+MGR_PENDING_FLAG_OFF = 0x222A3  # byte: non-zero => apply pending video mode
 
 
 class SetModeResHook(SimpleHook):
@@ -39,24 +45,30 @@ class SetModeResHook(SimpleHook):
     # mov [rsp+8],rbx ; mov [rsp+20],r9d ; mov [rsp+18],r8d ; mov [rsp+10],edx ;
     # push rbp/rsi/rdi/r12/r13/r14/r15 ; sub rsp,0xB0
     pattern = (
-        rb"\x48\x89\x5C\x24\x08\x44\x89\x4C\x24\x20\x44\x89\x44\x24\x18"
-        rb"\x89\x54\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57"
-        rb"\x48\x81\xEC\xB0\x00\x00\x00"
+        rb"\x48\x89\x5c\x24.\x44\x89\x4c\x24.\x44\x89\x44\x24.\x89\x54\x24.\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x81\xec...."
     )
     instruction_length = 5  # mov qword [rsp+8], rbx
     # control block: u32 enabled, u32 width, u32 height
     exports = [("control_block", 12)]
 
+    async def prehook(self):
+        # The cave allocator reuses freed blocks; stale dimensions must never
+        # become live when the entry jump is installed.
+        await self.write_bytes(self.control_block, b"\0" * 12)
+
     async def bytecode_generator(self, packed_exports):
         ctrl = packed_exports[0][1]  # packed 8-byte address of control_block
+        # Re-execute the ACTUAL overwritten instruction, read at install, instead of
+        # hardcoding `mov [rsp+8],rbx` — so the pattern can be operand-wildcarded for
+        # build resilience without the bytecode re-running a stale displacement.
+        original = await self.read_bytes(self.jump_address, self.instruction_length)
         return (
             b"\x48\xB8" + ctrl          # mov rax, control_block
             + b"\x83\x38\x00"           # cmp dword [rax], 0     (enabled?)
             + b"\x74\x07"               # je +7  -> skip the two movs
             + b"\x8B\x50\x04"           # mov edx, [rax+4]       (forced width)
             + b"\x44\x8B\x40\x08"       # mov r8d, [rax+8]       (forced height)
-            # ---- original overwritten instruction ----
-            + b"\x48\x89\x5C\x24\x08"   # mov [rsp+8], rbx
+            + original                  # original overwritten instruction (dynamic)
         )
 
 
@@ -83,14 +95,20 @@ class VideoManagerHook(SimpleHook):
     noops = 2               # jmp rel32 is 5 bytes; pad the 7-byte hole with 2 NOPs
     exports = [("manager_ptr", 8)]
 
+    async def prehook(self):
+        await self.write_bytes(self.manager_ptr, b"\0" * 8)
+
     async def bytecode_generator(self, packed_exports):
         mgr = packed_exports[0][1]  # packed 8-byte address of manager_ptr slot
+        # Re-execute the ACTUAL overwritten instructions, read at install, instead of
+        # hardcoding `mov rax,rsp ; mov [rax+0x10],rbx` (see SetModeResHook). The
+        # store below happens before the original recomputes rax, so rcx is captured
+        # first.
+        original = await self.read_bytes(self.jump_address, self.instruction_length)
         return (
             b"\x48\xB8" + mgr          # mov rax, manager_ptr  (our export slot)
             + b"\x48\x89\x08"          # mov [rax], rcx        (store the manager 'this')
-            # ---- original overwritten instructions (rax recomputed by mov rax,rsp) ----
-            + b"\x48\x8B\xC4"          # mov rax, rsp
-            + b"\x48\x89\x58\x10"      # mov [rax+0x10], rbx
+            + original                 # original overwritten instructions (dynamic)
         )
 
 
@@ -112,6 +130,7 @@ class ResolutionForcer:
         self.hook_handler = client.hook_handler
         self._setmode = None
         self._vm = None
+        self._window_lock = asyncio.Lock()
 
     @property
     def installed(self) -> bool:
@@ -127,13 +146,21 @@ class ResolutionForcer:
         try:
             self._setmode = SetModeResHook(self.hook_handler)
             await self._setmode.hook()
-            self._vm = VideoManagerHook(self.hook_handler)
+            hook_type = VideoManagerHook if sys.platform == "win32" else WineVideoManagerHook
+            self._vm = hook_type(self.hook_handler)
             await self._vm.hook()
         except Exception:
             await self.uninstall()
             raise
 
     async def uninstall(self):
+        if isinstance(self._vm, WineVideoManagerHook) and self._vm.jump_original_bytecode is not None:
+            from loguru import logger
+            try:
+                if not await self._vm.restore_style():
+                    logger.warning("Game window did not acknowledge restoring its sizing style")
+            except Exception as exc:
+                logger.debug(f"Game window style restore failed: {exc}")
         for hook in (self._setmode, self._vm):
             if hook is not None:
                 try:
@@ -142,6 +169,20 @@ class ResolutionForcer:
                     pass
         self._setmode = None
         self._vm = None
+
+    async def window_info(self):
+        if isinstance(self._vm, WineVideoManagerHook):
+            return await self._vm.window_info()
+        return None
+
+    async def bind_window(self, hwnd):
+        if hwnd and isinstance(self._vm, WineVideoManagerHook):
+            await self._vm.write_bytes(self._vm.window_state + 8, struct.pack('<Q', hwnd))
+
+    async def place_window(self, x, y, width, height):
+        async with self._window_lock:
+            if isinstance(self._vm, WineVideoManagerHook):
+                await self._vm.place_window(x, y, width, height)
 
     async def _manager_address(self) -> int:
         """The captured video-manager pointer (0 until the checker has run once)."""
@@ -179,6 +220,18 @@ class ResolutionForcer:
                 )
             except Exception:
                 pass
+
+    async def wait_applied(self, timeout: float = 3.0) -> bool:
+        """Wait for the engine to finish its pending video-mode change."""
+        mgr = await self._manager_address()
+        if not mgr:
+            return False
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if await self.hook_handler.read_bytes(mgr + MGR_PENDING_FLAG_OFF, 1) == b"\0":
+                return True
+            await asyncio.sleep(0.05)
+        return False
 
 
 # --- WndProc border hook (in-process drag-resize + frameless borderless) ---
@@ -300,28 +353,72 @@ class WndProcNCHitHook(SimpleHook):
     # metacharacters must be wildcarded with `.` (any byte) — here 0x24 ('$') in
     # `mov [rsp+0x20]`; the 4 dots wildcard the rip-relative displacement.
     pattern = (
-        rb"\x48\x83\xEC\x38\x4C\x8B\xD1\x48\x8B\x0D...."
-        rb"\x48\x85\xC9\x74\x1C\x48\x8B\x01\x4C\x89\x4C.\x20\x4D\x8B\xC8"
+        rb"\x48\x83\xec.\x4c\x8b\xd1\x48\x8b\x0d....\x48\x85\xc9\x74.\x48\x8b\x01\x4c\x89\x4c\x24.\x4d\x8b\xc8"
     )
     instruction_length = 7  # sub rsp,0x38 ; mov r10,rcx
-    exports = [("hit_rect", 24)]  # int32 left, top, right, bottom, margin, frameless
+    noops = 2
+    native = False
+    exports = [("hit_rect", 24)]  # int32 rect[4], margin, frameless
 
     async def get_hook_address(self, size: int) -> int:
         # The default 50 bytes isn't enough: body ~244 bytes + original (7) + jmp (5).
-        return await self.alloc(320)
+        return await self.alloc(512 if self.native else 320)
 
     async def get_hook_bytecode(self) -> bytes:
         # Allocate the export (sets self.hit_rect), assemble using its address, then
         # append the original overwritten bytes; SimpleHook appends the jump back.
-        addr = self.hook_handler.process.allocate(self.exports[0][1])
+        addr = self.hook_handler.process.allocate(32 if self.native else self.exports[0][1])
         self.hit_rect = addr
-        body = _assemble(_NCHIT_ASM.format(ctrl=addr))
+        body = b""
+        if self.native:
+            imports = await _window_imports(self.hook_handler, ('DefWindowProcW',))
+            # Let Wine handle native sizing messages and monitor constraints.
+            body = _assemble("""
+                mov rax, 0x{capture:x}
+                mov [rax], rcx
+                cmp edx, 0x46
+                je native_default
+                cmp edx, 0x112
+                jne nonclient
+                mov eax, r8d
+                and eax, 0xfff0
+                cmp eax, 0xf000
+                je native_default
+                jmp hit_test
+            nonclient:
+                cmp edx, 0xa1
+                jne minmax
+                cmp r8d, 10
+                jl hit_test
+                cmp r8d, 17
+                jg hit_test
+            native_default:
+                mov rax, 0x{DefWindowProcW:x}
+                jmp [rax]
+            minmax:
+                cmp edx, 0x24
+                jne hit_test
+                push rbx
+                sub rsp, 0x20
+                mov rbx, r9
+                mov rax, 0x{DefWindowProcW:x}
+                call [rax]
+                mov dword ptr [rbx+24], 64
+                mov dword ptr [rbx+28], 64
+                add rsp, 0x20
+                pop rbx
+                ret
+            hit_test:
+            """.format(capture=addr + 24, **imports))
+        body += _assemble(_NCHIT_ASM.format(ctrl=addr))
         original = await self.read_bytes(self.jump_address, self.instruction_length)
         bytecode = body + original
 
         return_addr = self.jump_address + self.instruction_length
         rel = return_addr - (self.hook_address + len(bytecode)) - 5
         bytecode += b"\xE9" + struct.pack("<i", rel)
+        if len(bytecode) > (512 if self.native else 320):
+            raise RuntimeError("Window sizing hook exceeds its code allocation")
         return bytecode
 
     async def prehook(self):
@@ -331,6 +428,7 @@ class WndProcNCHitHook(SimpleHook):
         await self.hook_handler.write_bytes(
             self.hit_rect, struct.pack("<iiiiii", -2_000_000_000, -2_000_000_000,
                                        2_000_000_000, 2_000_000_000, 0, 0)
+            + (b'\0' * 8 if self.native else b'')
         )
 
     async def unhook(self):
@@ -344,10 +442,11 @@ class WindowResizeBorder:
     so the game window is drag-resizable (and borderless when frameless is set).
     Call update_rect(screen_rect, margin, frameless) each tick."""
 
-    def __init__(self, client):
+    def __init__(self, client, *, native=False):
         self.client = client
         self.hook_handler = client.hook_handler
         self._hook = None
+        self._native = native
 
     @property
     def installed(self) -> bool:
@@ -358,6 +457,7 @@ class WindowResizeBorder:
             return
         await self.hook_handler._check_for_autobot()
         self._hook = WndProcNCHitHook(self.hook_handler)
+        self._hook.native = self._native
         await self._hook.hook()
 
     async def uninstall(self):
@@ -375,4 +475,212 @@ class WindowResizeBorder:
         await self.hook_handler.write_bytes(
             self._hook.hit_rect,
             struct.pack("<iiiiii", left, top, right, bottom, margin, 1 if frameless else 0)
-        )
+            )
+
+    async def native_window_handle(self):
+        if self._native and self._hook is not None:
+            raw = await self.hook_handler.read_bytes(self._hook.hit_rect + 24, 8)
+            return struct.unpack('<Q', raw)[0]
+        return 0
+
+
+async def _window_imports(handler, names):
+    import pefile
+    from wizwalker import utils
+
+    def read_imports():
+        with pefile.PE(str(utils.get_wiz_install() / 'Bin' / 'WizardGraphicalClient.exe'), fast_load=True) as pe:
+            pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+            return {
+                entry.name.decode(): entry.address - pe.OPTIONAL_HEADER.ImageBase
+                for dll in pe.DIRECTORY_ENTRY_IMPORT if dll.dll.lower() == b'user32.dll'
+                for entry in dll.imports if entry.name and entry.name.decode() in names
+            }
+
+    offsets = await asyncio.to_thread(read_imports)
+    missing = set(names) - offsets.keys()
+    if missing:
+        raise RuntimeError(f'Game USER32 imports missing: {sorted(missing)}')
+    base, _ = handler.process.process_handle.module('WizardGraphicalClient.exe')
+    return {name: base + rva for name, rva in offsets.items()}
+
+
+# GetActiveWindow can be NULL when attaching while the game is inactive. The
+# WndProc hook also captures the actual HWND, independent of keyboard focus.
+# Wine translates the Windows
+# sizing style to the native window manager; no compositor-specific IPC is used.
+# State: command:u32 (1=enable,2=restore,0=idle), original sizing bits:u32,
+# HWND:u64, WINDOWINFO (60 bytes), captured:u32, geometry_pending:u32,
+# requested client rectangle x/y/width/height:i32.
+_WINE_WINDOW_ASM = """
+    push rbx
+    sub rsp, 0x80
+    mov [rsp+0x40], rcx
+    mov [rsp+0x48], rdx
+    mov [rsp+0x50], r8
+    mov [rsp+0x58], r9
+    mov rbx, 0x{state:x}
+    cmp dword ptr [rbx], 0
+    je finish
+    cmp qword ptr [rbx+8], 0
+    jne have_window
+    mov rax, 0x{GetActiveWindow:x}
+    call [rax]
+    mov [rbx+8], rax
+    test rax, rax
+    je finish
+have_window:
+    mov dword ptr [rbx+16], 60
+    mov rcx, [rbx+8]
+    lea rdx, [rbx+16]
+    mov rax, 0x{GetWindowInfo:x}
+    call [rax]
+    test eax, eax
+    jne got_info
+    mov qword ptr [rbx+8], 0
+    jmp finish
+ got_info:
+    mov r8d, [rbx+52]
+    cmp dword ptr [rbx+76], 0
+    jne captured
+    mov eax, r8d
+    and eax, 0x50000
+    mov [rbx+4], eax
+    mov dword ptr [rbx+76], 1
+ captured:
+    cmp dword ptr [rbx], 2
+    je restore_style
+    or r8d, 0x50000
+    jmp apply_style
+ restore_style:
+    and r8d, 0xfffaffff
+    or r8d, [rbx+4]
+ apply_style:
+    cmp r8d, [rbx+52]
+    je acknowledge
+    mov [rsp+0x70], r8d
+    mov rax, [rbx+36]
+    mov [rsp+0x60], rax
+    mov rax, [rbx+44]
+    mov [rsp+0x68], rax
+    mov rcx, [rbx+8]
+    mov edx, -16
+    mov rax, 0x{SetWindowLongPtrA:x}
+    call [rax]
+    lea rcx, [rsp+0x60]
+    mov edx, [rsp+0x70]
+    xor r8d, r8d
+    mov r9d, [rbx+56]
+    mov rax, 0x{AdjustWindowRectEx:x}
+    call [rax]
+    mov r8d, [rsp+0x60]
+    mov r9d, [rsp+0x64]
+    mov eax, [rsp+0x68]
+    sub eax, r8d
+    mov [rsp+0x20], rax
+    mov eax, [rsp+0x6c]
+    sub eax, r9d
+    mov [rsp+0x28], rax
+    mov qword ptr [rsp+0x30], 0x34
+    mov rcx, [rbx+8]
+    xor edx, edx
+    mov rax, 0x{SetWindowPos:x}
+    call [rax]
+    jmp finish
+ acknowledge:
+    cmp dword ptr [rbx], 2
+    jne geometry
+    mov dword ptr [rbx], 0
+    jmp finish
+ geometry:
+    cmp dword ptr [rbx+80], 0
+    je finish
+    mov eax, [rbx+84]
+    mov [rsp+0x60], eax
+    add eax, [rbx+92]
+    mov [rsp+0x68], eax
+    mov eax, [rbx+88]
+    mov [rsp+0x64], eax
+    add eax, [rbx+96]
+    mov [rsp+0x6c], eax
+    lea rcx, [rsp+0x60]
+    mov edx, [rbx+52]
+    xor r8d, r8d
+    mov r9d, [rbx+56]
+    mov rax, 0x{AdjustWindowRectEx:x}
+    call [rax]
+    mov r8d, [rsp+0x60]
+    mov r9d, [rsp+0x64]
+    mov eax, [rsp+0x68]
+    sub eax, r8d
+    mov [rsp+0x20], rax
+    mov eax, [rsp+0x6c]
+    sub eax, r9d
+    mov [rsp+0x28], rax
+    mov qword ptr [rsp+0x30], 0x14
+    mov rcx, [rbx+8]
+    xor edx, edx
+    mov rax, 0x{SetWindowPos:x}
+    call [rax]
+    mov rcx, [rbx+8]
+    lea rdx, [rbx+16]
+    mov rax, 0x{GetWindowInfo:x}
+    call [rax]
+    mov dword ptr [rbx+80], 0
+ finish:
+    mov rcx, [rsp+0x40]
+    mov rdx, [rsp+0x48]
+    mov r8, [rsp+0x50]
+    mov r9, [rsp+0x58]
+    add rsp, 0x80
+    pop rbx
+"""
+
+
+class WineVideoManagerHook(VideoManagerHook):
+    exports = [("manager_ptr", 8), ("window_state", 100)]
+
+    async def get_hook_address(self, size):
+        return await self.alloc(768)
+
+    async def prehook(self):
+        await super().prehook()
+        await self.write_bytes(self.window_state, struct.pack('<I', 1) + b'\0' * 96)
+
+    async def bytecode_generator(self, packed_exports):
+        imports = await _window_imports(self.hook_handler, (
+            'GetActiveWindow', 'GetWindowInfo', 'SetWindowLongPtrA', 'SetWindowPos',
+            'AdjustWindowRectEx',
+        ))
+        body = _assemble(_WINE_WINDOW_ASM.format(state=self.window_state, **imports))
+        body += await super().bytecode_generator(packed_exports)
+        if len(body) + 5 > 768:
+            raise RuntimeError('Wine window hook exceeds its code allocation')
+        return body
+
+    async def place_window(self, x, y, width, height):
+        # Publish the command last so the window thread sees a complete rectangle.
+        await self.write_bytes(self.window_state + 84, struct.pack('<iiii', x, y, width, height))
+        await self.write_bytes(self.window_state + 80, struct.pack('<I', 1))
+        for _ in range(60):
+            if await self.read_bytes(self.window_state + 80, 4) == b'\0' * 4:
+                return
+            await asyncio.sleep(0.05)
+        raise RuntimeError('Wine did not acknowledge the requested window geometry')
+
+    async def restore_style(self):
+        await self.write_bytes(self.window_state, struct.pack('<I', 2))
+        for _ in range(60):
+            if await self.read_bytes(self.window_state, 4) == b'\0' * 4:
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    async def window_info(self):
+        state = await self.read_bytes(self.window_state, 80)
+        if not struct.unpack_from('<Q', state, 8)[0] or not struct.unpack_from('<I', state, 76)[0]:
+            return None
+        outer = struct.unpack_from('<iiii', state, 20)
+        client = struct.unpack_from('<iiii', state, 36)
+        style = struct.unpack_from('<I', state, 52)[0]
+        return outer, client, style

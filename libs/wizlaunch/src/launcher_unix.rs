@@ -1,4 +1,4 @@
-//! Native Deimos launches Wine/Proton without entering a separate namespace.
+//! Native Deimos launches Wine/Proton with shared host mounts and process IDs.
 use crate::errors::VaultError;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -87,8 +87,8 @@ pub(crate) fn wine_command() -> Result<Command, VaultError> {
 pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u32, VaultError> {
     #[cfg(target_os = "linux")]
     {
-        // Wine double-forks. Adopt its orphans so Yama's ptrace_scope=1 still
-        // regards the game as our descendant and permits native memory hooks.
+        // Wine double-forks; keep its orphans under Deimos while it is alive.
+        // Cross-run memory access comes from the user namespace below.
         unsafe extern "C" {
             fn prctl(option: i32, ...) -> i32;
         }
@@ -146,10 +146,14 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
                     .unwrap_or(home()?.join(".local/share/Deimos-linux"))
                     .join("prefix"),
             );
-        let mut cmd = Command::new(proton);
-        // `run` maps the Steam library drive; `runinprefix` does not. Do not wrap
-        // in steam-run: its private /tmp and user namespace break native hooks.
-        cmd.arg("run")
+        // A host process owned by the namespace creator can access its clients
+        // even after their launcher exits (Yama scope 1). Keep host UIDs and the
+        // mount/PID namespaces: a private /tmp would split the wineserver session.
+        let mut cmd = Command::new("unshare");
+        cmd.args(["--user", "--map-current-user", "--"])
+            .arg(proton)
+            // `run` maps the Steam library drive; `runinprefix` does not.
+            .arg("run")
             .env("STEAM_COMPAT_DATA_PATH", prefix)
             .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
             .env("STEAM_COMPAT_INSTALL_PATH", bin.parent().unwrap())

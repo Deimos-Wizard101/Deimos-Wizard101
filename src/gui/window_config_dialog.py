@@ -27,46 +27,72 @@ from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFont
 import wizlaunch
 
 
-# ---- physical monitor enumeration (matches SetWindowPos screen coords) ----
+# ---- physical monitor enumeration ----
+# Windows: EnumDisplayMonitors gives physical virtual-desktop coords that match
+# SetWindowPos. Elsewhere (Linux): Qt's QScreen is the cross-platform equivalent
+# and matches the X11 screen coords the window is positioned in. The Win32 types
+# (WINFUNCTYPE etc.) only exist on Windows, so they stay behind the guard — this
+# module must import on every platform (the dialog itself is pure Qt).
 _user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 
 
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
-                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+if sys.platform == "win32":
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    _MONENUMPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT), ctypes.c_double
+    )
+
+    def _enum_monitors_win32():
+        out = []
+
+        def _cb(hmon, hdc, lprc, lparam):
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            _user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+            r, wk = mi.rcMonitor, mi.rcWork
+            out.append((r.left, r.top, r.right - r.left, r.bottom - r.top, bool(mi.dwFlags & 1),
+                        (wk.left, wk.top, wk.right - wk.left, wk.bottom - wk.top)))
+            return 1
+
+        _user32.EnumDisplayMonitors(None, None, _MONENUMPROC(_cb), 0)
+        if not out:
+            sw, sh = _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
+            out.append((0, 0, sw, sh, True, (0, 0, sw, sh)))
+        return out
 
 
-_MONENUMPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT), ctypes.c_double
-)
+def _enum_monitors_qt():
+    """Monitor layout via Qt (non-Windows). ``QScreen.geometry`` is the full
+    monitor rect in virtual-desktop coords; ``availableGeometry`` is its work
+    area (minus panels/docks) — the analogue of the Win32 rcMonitor/rcWork."""
+    from PyQt6.QtGui import QGuiApplication
+
+    out = []
+    primary = QGuiApplication.primaryScreen()
+    for sc in QGuiApplication.screens():
+        g, a = sc.geometry(), sc.availableGeometry()
+        out.append((g.x(), g.y(), g.width(), g.height(), sc is primary,
+                    (a.x(), a.y(), a.width(), a.height())))
+    if not out:
+        out.append((0, 0, 1920, 1080, True, (0, 0, 1920, 1080)))
+    return out
 
 
 def enum_monitors():
     """Return [(x, y, w, h, is_primary, (wx, wy, ww, wh)), ...] in physical
     virtual-desktop coords.
 
-    The trailing tuple is the monitor's *work area* (``rcWork``) — the screen
-    minus the taskbar and any docked appbars. Windows reports this per monitor,
-    so it correctly reflects a taskbar shown on all displays or only the primary.
-    The taskbar region is the difference between the monitor and its work area
-    (see ``_taskbar_rect``).
+    The trailing tuple is the monitor's *work area* — the screen minus the
+    taskbar/panel and any docked appbars (``rcWork`` on Windows,
+    ``availableGeometry`` on Qt). The taskbar region is the difference between the
+    monitor and its work area (see ``_taskbar_rect``).
     """
-    out = []
-
-    def _cb(hmon, hdc, lprc, lparam):
-        mi = _MONITORINFO()
-        mi.cbSize = ctypes.sizeof(_MONITORINFO)
-        _user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
-        r, wk = mi.rcMonitor, mi.rcWork
-        out.append((r.left, r.top, r.right - r.left, r.bottom - r.top, bool(mi.dwFlags & 1),
-                    (wk.left, wk.top, wk.right - wk.left, wk.bottom - wk.top)))
-        return 1
-
-    _user32.EnumDisplayMonitors(None, None, _MONENUMPROC(_cb), 0)
-    if not out:
-        sw, sh = _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
-        out.append((0, 0, sw, sh, True, (0, 0, sw, sh)))
-    return out
+    if sys.platform == "win32":
+        return _enum_monitors_win32()
+    return _enum_monitors_qt()
 
 
 def _taskbar_rect(mon):

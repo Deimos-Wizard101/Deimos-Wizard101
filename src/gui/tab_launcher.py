@@ -1,3 +1,4 @@
+import sys
 import os
 
 from PyQt6.QtWidgets import (
@@ -124,6 +125,19 @@ def build_launcher_tab(ctx):
             nick_input.setPlaceholderText(tl('nickname'))
             dlg_layout.addWidget(nick_input)
 
+        # Off Windows there is no CredUI dialog to collect credentials, so the
+        # fields are gathered here and handed to wizlaunch.save_account, which
+        # stores them in the OS keyring.
+        user_input = pass_input = None
+        if not editing and sys.platform != "win32":
+            dlg_layout.addWidget(QLabel(tl('username')))
+            user_input = QLineEdit()
+            dlg_layout.addWidget(user_input)
+            dlg_layout.addWidget(QLabel(tl('password')))
+            pass_input = QLineEdit()
+            pass_input.setEchoMode(QLineEdit.EchoMode.Password)
+            dlg_layout.addWidget(pass_input)
+
         steam_cb = QCheckBox(tl('steam_mode'))
         steam_cb.setChecked(bool(steam))
         dlg_layout.addWidget(steam_cb)
@@ -137,8 +151,15 @@ def build_launcher_tab(ctx):
                 dlg.accept()
             else:
                 nick = nick_input.text().strip()
+                creds = None
+                if user_input is not None:
+                    creds = (user_input.text(), pass_input.text())
+                    if not all(creds):
+                        return
                 if nick:
-                    send_queue.put(GUICommand(GUICommandType.SaveAccount, (nick, steam_val)))
+                    send_queue.put(
+                        GUICommand(GUICommandType.SaveAccount, (nick, steam_val, creds))
+                    )
                     dlg.accept()
         save_btn.clicked.connect(_on_save)
         dlg_layout.addWidget(save_btn)
@@ -423,8 +444,11 @@ def build_launcher_tab(ctx):
 
     # Resolve game path: saved setting > auto-detect
     _saved_path = ctx.settings.get_setting('game_path') if ctx.settings else None
+    _env_path = os.environ.get("WIZLAUNCH_GAME_PATH", "")
     if _saved_path and os.path.isdir(_saved_path):
         _resolved_path = _saved_path
+    elif _env_path and os.path.isdir(_env_path):
+        _resolved_path = _env_path
     else:
         _steam_path = r"C:\Program Files (x86)\Steam\steamapps\common\Wizard101"
         _default_path = r"C:\ProgramData\KingsIsle Entertainment\Wizard101"

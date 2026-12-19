@@ -3,6 +3,8 @@ import os
 import shutil
 from pathlib import Path
 
+from src.app_dirs import data_dir
+
 
 DEFAULT_THEME = {
     "bg_color": "#1e1e1e",
@@ -48,7 +50,7 @@ DEFAULT_SETTINGS = {
     # undistorted. Disable to leave game windows untouched.
     "client_resizing": True,
     # Split long teleports into hops so the server accepts them. Off = single direct teleport.
-    "chained_teleport": False,
+    "chained_teleport": True,
     # [launcher]
     "remember_chosen_clients": False,
     # Verify/patch game files (via the bundled wizpatch binary) before launching.
@@ -129,15 +131,13 @@ _INI_KEY_MAP = {
 
 
 def _theme_path() -> Path:
-    appdata = os.environ.get("APPDATA", "")
-    return Path(appdata) / "Deimos" / "default_theme.json"
+    return data_dir() / "default_theme.json"
 
 
 class DeimosSettings:
     def __init__(self, settings_path: str | None = None):
         if settings_path is None:
-            appdata = os.environ.get("APPDATA", "")
-            settings_dir = Path(appdata) / "Deimos"
+            settings_dir = data_dir()
             settings_dir.mkdir(parents=True, exist_ok=True)
             self._path = settings_dir / "settings.json"
         else:

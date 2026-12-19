@@ -139,12 +139,14 @@ def set_window_title(handle: int, title: str):
 
 
 def set_window_geometry(win: int, x: int, y: int, w: int, h: int):
-    """Best-effort move+resize of the game window. Honored on floating WMs; a
-    tiling WM (Hyprland, sway, …) owns the layout and may ignore it — resolution
-    forcing keys off the window's ACTUAL size regardless, so the user resizing via
-    the WM still works."""
-    _run_nowait(["xdotool", "windowsize", str(win), str(int(w)), str(int(h))])
-    _run_nowait(["xdotool", "windowmove", str(win), str(int(x)), str(int(y))])
+    """Request client-area geometry; callers must read back the WM's result."""
+    # Wine pins min/max size hints again after a video-mode change.
+    set_resizable(win, True)
+    for args in (
+        ["xdotool", "windowsize", str(win), str(int(w)), str(int(h))],
+        ["xdotool", "windowmove", str(win), str(int(x)), str(int(y))],
+    ):
+        subprocess.run(args, check=True, capture_output=True, timeout=_XDOTOOL_TIMEOUT)
 
 
 # ---- keyboard input (zhol native backend; synthetic X11 key events) ----
