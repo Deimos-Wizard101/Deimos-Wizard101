@@ -184,6 +184,11 @@ class ResolutionForcer:
             if isinstance(self._vm, WineVideoManagerHook):
                 await self._vm.place_window(x, y, width, height)
 
+    async def enable_sizing(self):
+        async with self._window_lock:
+            if isinstance(self._vm, WineVideoManagerHook):
+                await self._vm.enable_sizing()
+
     async def _manager_address(self) -> int:
         """The captured video-manager pointer (0 until the checker has run once)."""
         if self._vm is None:
@@ -680,6 +685,16 @@ class WineVideoManagerHook(VideoManagerHook):
                 return
             await asyncio.sleep(0.05)
         raise RuntimeError('Wine did not acknowledge the requested window geometry')
+
+    async def enable_sizing(self):
+        # The game's video-mode reset can remove WS_THICKFRAME. Re-enable it
+        # explicitly after that reset, rather than fighting styles every frame.
+        await self.write_bytes(self.window_state, struct.pack('<I', 1))
+        for _ in range(60):
+            if await self.read_bytes(self.window_state, 4) == struct.pack('<I', 3):
+                return
+            await asyncio.sleep(0.05)
+        raise RuntimeError('Wine did not acknowledge enabling window resizing')
 
     async def restore_style(self):
         await self.write_bytes(self.window_state, struct.pack('<I', 2))
