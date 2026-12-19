@@ -14,13 +14,17 @@ nix develop .#macos-bundle --command python3 scripts/macos/test_updates.py
 
 The script downloads a checksum-pinned Sparkle distribution, builds the app,
 checks its signatures and portable library links, and smoke-tests its packaged
-interpreter. The first build can take several minutes.
+interpreter. It also checks real frozen spawn/resource-tracker processes before
+any GUI launch. The first build can take several minutes. **By default it stops
+after preparing the test; it does not open Deimos.** The interactive macOS flow
+is not yet verified. To explicitly opt into opening the GUI and installing the
+local update, add `--launch` to the command above.
 
 It creates/reuses a **test-only** Keychain account named
 `com.slackaduts.deimos.sparkletest.updates`. Allow Sparkle's key tools to access
 that item when macOS asks. No production update key is used or exported.
 
-The script then:
+With `--launch`, the script then:
 
 1. Creates builds `1.0` and `1.1` from identical application code, under the
    separate bundle identifier `com.slackaduts.deimos.sparkletest`.

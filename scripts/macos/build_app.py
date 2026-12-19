@@ -62,10 +62,11 @@ def build_app(output, info, sparkle, identity='-'):
     sign_app(app, identity)
     check_portable(app)
     # Exercise the packaged interpreter/imports without Python/Nix environment
-    # variables. The frozen runtime hook handles this flag before starting Qt.
+    # variables. The frozen entry point handles these flags before starting Qt.
     clean_env = {k: v for k, v in os.environ.items()
                  if not k.startswith(('PYTHON', 'DYLD_', 'QT_', 'NIX_'))}
     clean_env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    run(app / 'Contents/MacOS/Deimos', '--deimos-process-check', env=clean_env, cwd='/', timeout=20)
     run(app / 'Contents/MacOS/Deimos', '--deimos-bundle-check', env=clean_env, cwd='/', timeout=120)
     print(f'Built {app} ({platform.machine()}, version {info["CFBundleVersion"]})', flush=True)
     return app

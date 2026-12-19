@@ -49,6 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sparkle-dir', help='use an existing Sparkle distribution instead of downloading')
     parser.add_argument('--timeout', type=int, default=900, help='seconds to finish the interactive update')
+    parser.add_argument('--launch', action='store_true', help='explicitly open the app and run the interactive update test')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('run on macOS with the Deimos Python 3.13 build environment')
@@ -85,6 +86,11 @@ def main():
                     capture_output=True, text=True).stdout.strip()
     run(sparkle / 'bin/sign_update', '--account', KEY_ACCOUNT, '--verify', archive, signature)
     (feed / 'appcast.xml').write_bytes(appcast(base_url, signature, archive.stat().st_size))
+    if not args.launch:
+        server.server_close()
+        print('Build and process checks complete. No GUI was opened.\n'
+              'The interactive macOS update remains unverified. Use --launch only when ready to test it.', flush=True)
+        return
     # Only the archive and appcast are exposed; app copies and the receipt remain
     # outside the document root. HTTP is allowed solely for this test's localhost.
     thread = threading.Thread(target=server.serve_forever, daemon=True)

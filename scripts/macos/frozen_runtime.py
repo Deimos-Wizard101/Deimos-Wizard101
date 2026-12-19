@@ -1,12 +1,13 @@
-"""Bootstrap the signed PyInstaller interpreter host before Deimos imports."""
-import multiprocessing
+"""Frozen app entry point, executed after PyInstaller's runtime hooks."""
 import os
 import sys
+from frozen_bootstrap import bootstrap
+
+bootstrap()
 
 # The PyInstaller bootloader itself carries the debugger entitlement, so do not
 # build/re-exec the development Rust host from inside the installed app.
 sys._deimos_launcher = True
-multiprocessing.freeze_support()
 os.chdir(sys._MEIPASS)
 
 if '--deimos-bundle-check' in sys.argv:
@@ -36,5 +37,17 @@ if '--deimos-bundle-check' in sys.argv:
 # main event loop; the test feed still requires a manual update check.
 from Foundation import NSBundle
 if NSBundle.mainBundle().bundleIdentifier() == 'com.slackaduts.deimos.sparkletest':
+    import fcntl
+    receipt = NSBundle.mainBundle().objectForInfoDictionaryKey_('DeimosSparkleTestReceipt')
+    # Keep this descriptor alive until exit; duplicate test-app launches must
+    # never reach GUI/keyring initialization, even with no helper arguments.
+    _instance_lock = open(str(receipt) + '.lock', 'a')
+    try:
+        fcntl.flock(_instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit('This update-test app is already running')
     from src import macos_sparkle
     macos_sparkle.start()
+
+import runpy
+runpy.run_module('Deimos', run_name='__main__')
