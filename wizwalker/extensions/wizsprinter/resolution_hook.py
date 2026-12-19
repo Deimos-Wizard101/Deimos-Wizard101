@@ -511,7 +511,8 @@ async def _window_imports(handler, names):
 # sizing style to the native window manager; no compositor-specific IPC is used.
 # State: command:u32 (1=enable,2=restore,0=idle), original sizing bits:u32,
 # HWND:u64, WINDOWINFO (60 bytes), captured:u32, geometry_pending:u32,
-# requested client rectangle x/y/width/height:i32.
+# requested client rectangle x/y/width/height:i32, re-entry guard:u32.
+# SetWindowPos can synchronously re-enter this hook before geometry is acknowledged.
 _WINE_WINDOW_ASM = """
     push rbx
     sub rsp, 0x80
@@ -520,15 +521,19 @@ _WINE_WINDOW_ASM = """
     mov [rsp+0x50], r8
     mov [rsp+0x58], r9
     mov rbx, 0x{state:x}
+    mov eax, 1
+    xchg dword ptr [rbx+100], eax
+    test eax, eax
+    jne finish
     cmp dword ptr [rbx], 0
-    je finish
+    je release_owner
     cmp qword ptr [rbx+8], 0
     jne have_window
     mov rax, 0x{GetActiveWindow:x}
     call [rax]
     mov [rbx+8], rax
     test rax, rax
-    je finish
+    je release_owner
 have_window:
     mov dword ptr [rbx+16], 60
     mov rcx, [rbx+8]
@@ -538,7 +543,7 @@ have_window:
     test eax, eax
     jne got_info
     mov qword ptr [rbx+8], 0
-    jmp finish
+    jmp release_owner
  got_info:
     mov r8d, [rbx+52]
     cmp dword ptr [rbx+76], 0
@@ -586,15 +591,15 @@ have_window:
     xor edx, edx
     mov rax, 0x{SetWindowPos:x}
     call [rax]
-    jmp finish
+    jmp release_owner
  acknowledge:
     cmp dword ptr [rbx], 2
     jne geometry
     mov dword ptr [rbx], 0
-    jmp finish
+    jmp release_owner
  geometry:
     cmp dword ptr [rbx+80], 0
-    je finish
+    je release_owner
     mov eax, [rbx+84]
     mov [rsp+0x60], eax
     add eax, [rbx+92]
@@ -627,6 +632,8 @@ have_window:
     mov rax, 0x{GetWindowInfo:x}
     call [rax]
     mov dword ptr [rbx+80], 0
+ release_owner:
+    mov dword ptr [rbx+100], 0
  finish:
     mov rcx, [rsp+0x40]
     mov rdx, [rsp+0x48]
@@ -638,14 +645,14 @@ have_window:
 
 
 class WineVideoManagerHook(VideoManagerHook):
-    exports = [("manager_ptr", 8), ("window_state", 100)]
+    exports = [("manager_ptr", 8), ("window_state", 104)]
 
     async def get_hook_address(self, size):
         return await self.alloc(768)
 
     async def prehook(self):
         await super().prehook()
-        await self.write_bytes(self.window_state, struct.pack('<I', 1) + b'\0' * 96)
+        await self.write_bytes(self.window_state, struct.pack('<I', 1) + b'\0' * 100)
 
     async def bytecode_generator(self, packed_exports):
         imports = await _window_imports(self.hook_handler, (
