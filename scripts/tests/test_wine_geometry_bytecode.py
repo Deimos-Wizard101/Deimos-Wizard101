@@ -13,6 +13,14 @@ from wizwalker.extensions.wizsprinter.resolution_hook import _WINE_WINDOW_ASM, _
                      'executes x86-64 hook bytecode on Linux')
 class WineGeometryBytecodeTests(unittest.TestCase):
     def test_inactive_window_capture_allows_real_geometry_acknowledgement(self):
+        self._exercise_geometry(0x50000)
+
+    def test_game_restoring_style_cannot_starve_geometry_or_resize_each_frame(self):
+        # GetWindowInfo keeps returning the game's original non-resizable style,
+        # including after our SetWindowLongPtr call and subsequent mode changes.
+        self._exercise_geometry(0)
+
+    def _exercise_geometry(self, style):
         blocks = []
         slots = []
 
@@ -34,7 +42,7 @@ class WineGeometryBytecodeTests(unittest.TestCase):
         calls = ctypes.c_uint32(0)
         imports = {
             'GetActiveWindow': imported('xor eax, eax; ret'),
-            'GetWindowInfo': imported('mov dword ptr [rdx+36], 0x50000; mov eax, 1; ret'),
+            'GetWindowInfo': imported(f'mov dword ptr [rdx+36], {style}; mov eax, 1; ret'),
             'SetWindowLongPtrA': imported('ret'),
             'AdjustWindowRectEx': imported('mov eax, 1; ret'),
             'SetWindowPos': imported(f'''
@@ -76,13 +84,16 @@ class WineGeometryBytecodeTests(unittest.TestCase):
             # The HWND captured from WndProc is supplied independently of focus.
             struct.pack_into('<Q', state, 8, 0x10042)
             frame()
+            frame()
             self.assertEqual(struct.unpack_from('<I', state, 80)[0], 0)
             self.assertEqual(struct.unpack_from('<I', state, 76)[0], 1)
             self.assertEqual(struct.unpack('<4i', position.raw), (148, 161, 3598, 794))
-            self.assertEqual(calls.value, 1)
+            expected_calls = 1 if style else 2  # one style change, one placement
+            self.assertEqual(calls.value, expected_calls)
             self.assertEqual(struct.unpack_from('<I', state, 100)[0], 0)
-            frame()
-            self.assertEqual(calls.value, 1)
+            for _ in range(10):
+                frame()
+            self.assertEqual(calls.value, expected_calls)
         finally:
             for block in blocks:
                 block.close()
