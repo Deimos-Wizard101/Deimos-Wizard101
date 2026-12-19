@@ -15,6 +15,7 @@ dist/
 .secrets
 *.lock
 !/flake.lock
+!/scripts/macos/launcher/Cargo.lock
 !.gitignore
 .*
 target/

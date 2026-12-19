@@ -18,10 +18,12 @@
         pkgs = import nixpkgs { inherit system; };
         python = pkgs.python313;
         py = python.pkgs;
+        inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+        linuxTools = pkgs.lib.optionals isLinux [ pkgs.xdotool pkgs.util-linux ];
 
         # ---- PyPI packages missing from nixpkgs -------------------------------
         # Taken as wheels rather than built from source: katsuba and iced-x86 are
-        # Rust extensions published as abi3 manylinux wheels, so a source build
+        # Rust extensions published as abi3 platform wheels, so a source build
         # would mean vendoring two more cargo trees for no gain.
         wheel = { pname, version, url, hash, deps ? [ ], abi3 ? false }:
           py.buildPythonPackage {
@@ -29,8 +31,8 @@
             format = "wheel";
             src = pkgs.fetchurl { inherit url hash; };
             propagatedBuildInputs = deps;
-            nativeBuildInputs = pkgs.lib.optionals abi3 [ pkgs.autoPatchelfHook ];
-            buildInputs = pkgs.lib.optionals abi3 [ pkgs.stdenv.cc.cc.lib ];
+            nativeBuildInputs = pkgs.lib.optionals (abi3 && isLinux) [ pkgs.autoPatchelfHook ];
+            buildInputs = pkgs.lib.optionals (abi3 && isLinux) [ pkgs.stdenv.cc.cc.lib ];
             # The wheels ship no tests and import fine; pythonImportsCheck is the
             # real gate (it catches a broken autoPatchelf).
             doCheck = false;
@@ -43,21 +45,43 @@
             pythonImportsCheck = [ (builtins.replaceStrings [ "-" ] [ "_" ] pname) ];
           };
 
-        katsuba = wheel {
+        katsuba = wheel ({
           pname = "katsuba";
           version = "0.7.3";
           abi3 = true;
-          url = "https://files.pythonhosted.org/packages/1f/ab/43fc0cef6a46ee85109e3b3a900ab65f09a79069b75dbccc0d13c354e8c8/katsuba-0.7.3-cp312-abi3-manylinux_2_28_x86_64.whl";
-          hash = "sha256-5NtPsgLoOOnm9gKxbjrN38hwTte4FL5genWbLUVkKdg=";
-        };
+        } // {
+          x86_64-linux = {
+            url = "https://files.pythonhosted.org/packages/1f/ab/43fc0cef6a46ee85109e3b3a900ab65f09a79069b75dbccc0d13c354e8c8/katsuba-0.7.3-cp312-abi3-manylinux_2_28_x86_64.whl";
+            hash = "sha256-5NtPsgLoOOnm9gKxbjrN38hwTte4FL5genWbLUVkKdg=";
+          };
+          aarch64-linux = {
+            url = "https://files.pythonhosted.org/packages/10/58/32d2a6980e9c50824267f8905075ce51230d33707e455f6d8c278ce014ef/katsuba-0.7.3-cp312-abi3-manylinux_2_28_aarch64.whl";
+            hash = "sha256-D82wVlrE0gPdzgtjiVEqeIxRmaFvyVNH968C3v+Osw8=";
+          };
+          aarch64-darwin = {
+            url = "https://files.pythonhosted.org/packages/a7/d5/85e2af03ebb73ff3933bc7097d8f9802b7c358a5833ac8ba8e8194fcbcae/katsuba-0.7.3-cp312-abi3-macosx_11_0_arm64.whl";
+            hash = "sha256-bGBzilIIoADWvAAzbrJffjwaRgEmH8gtw5lXRUgBZrQ=";
+          };
+        }.${system});
 
-        iced-x86 = wheel {
+        iced-x86 = wheel ({
           pname = "iced-x86";
           version = "1.22.0";
           abi3 = true;
-          url = "https://files.pythonhosted.org/packages/e5/0e/f11b276ce18eebcd91d943dda557026b53049a7f08470254508aee50f949/iced_x86-1.22.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl";
-          hash = "sha256-ULWFs2nNP/ZTn30C+kM3YFlIH6zud+s0pTB6P1+e2mI=";
-        };
+        } // {
+          x86_64-linux = {
+            url = "https://files.pythonhosted.org/packages/e5/0e/f11b276ce18eebcd91d943dda557026b53049a7f08470254508aee50f949/iced_x86-1.22.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl";
+            hash = "sha256-ULWFs2nNP/ZTn30C+kM3YFlIH6zud+s0pTB6P1+e2mI=";
+          };
+          aarch64-linux = {
+            url = "https://files.pythonhosted.org/packages/19/b5/4a3b8a8ce8c0dde2e549c7e93c8c6636dd114db429e90d02895861a46491/iced_x86-1.22.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl";
+            hash = "sha256-YkylS5LqhFQSeHGeNaveDyeoCTklkjp67GtXaXjjPx0=";
+          };
+          aarch64-darwin = {
+            url = "https://files.pythonhosted.org/packages/88/1c/bd9d4f44c6cf57373918f88bd9005f65331f779275748811cbb9c6e0ee34/iced_x86-1.22.0-cp311-abi3-macosx_11_0_universal2.whl";
+            hash = "sha256-7/H9Lq+ljwQ+yknI5vVxSOlwhFOYsR9tNnZxB07Hvic=";
+          };
+        }.${system});
 
         # 0.14.1, not the newer 0.17: wiztype pins memobj==0.14.1, and this is
         # the combination the working dev environment runs. (0.14.1 has no
@@ -108,8 +132,8 @@
               runHook preInstall
               # cargo puts the cdylib in target/release or target/<triple>/release
               # depending on whether a target was specified; find it either way.
-              so=$(find target -type f -name 'lib${pname}.so' | head -1)
-              [ -n "$so" ] || { echo "lib${pname}.so not found under target/"; exit 1; }
+              so=$(find target -type f -name 'lib${pname}${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}' | head -1)
+              [ -n "$so" ] || { echo "${pname} shared library not found under target/"; exit 1; }
               install -Dm755 "$so" $out/${python.sitePackages}/${pname}.so
               runHook postInstall
             '';
@@ -168,9 +192,6 @@
         };
 
         pythonDeps = with py; [
-          # Undeclared in pyproject.toml but imported by wizwalker/_linux_hotkey.py;
-          # without it global hotkeys raise ModuleNotFoundError at startup.
-          evdev
           loguru
           pypresence
           pyperclip
@@ -182,7 +203,31 @@
           numpy
           shapely
           keystone-engine
-        ] ++ [ katsuba wiztype wizwalker wizsprinter zhol kinif wizlaunch ];
+        ] ++ pkgs.lib.optionals isLinux [ py.evdev ]
+          ++ pkgs.lib.optionals isDarwin [
+            py.pyobjc-framework-Cocoa
+            py.pyobjc-framework-Quartz
+            py.pyobjc-framework-ApplicationServices
+          ]
+          ++ [ katsuba wiztype wizwalker wizsprinter zhol kinif wizlaunch ];
+
+        pythonEnv = python.withPackages (_: pythonDeps);
+
+        # The entitlement must belong to the interpreter host itself; wrapping
+        # an unsigned Python process would lose permission to attach to Wine.
+        macosLauncher = pkgs.rustPlatform.buildRustPackage {
+          pname = "deimos-launcher";
+          version = "0.1.0";
+          src = pkgs.lib.cleanSource ./scripts/macos/launcher;
+          cargoLock.lockFile = ./scripts/macos/launcher/Cargo.lock;
+          nativeBuildInputs = [ python ];
+          PYO3_PYTHON = "${python}/bin/python3";
+          doCheck = false;
+          postFixup = ''
+            /usr/bin/codesign --force --sign - \
+              --entitlements $src/launcher.entitlements $out/bin/deimos-launcher
+          '';
+        };
 
       in
       {
@@ -210,15 +255,24 @@
             mkdir -p $out/share/deimos
             cp -r Deimos.py src locale Deimos-logo.png $out/share/deimos/
 
-            makeWrapper ${python.withPackages (_: pythonDeps)}/bin/python3 \
+            platformArgs=(
+              ${pkgs.lib.optionalString isDarwin ''
+                --prefix PYTHONPATH : "${pythonEnv}/${python.sitePackages}"
+                --set PYTHONHOME "${pythonEnv}"
+                --set-default QT_QPA_PLATFORM cocoa
+              ''}
+              ${pkgs.lib.optionalString isLinux ''
+                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.gnutls pkgs.freetype pkgs.fontconfig ]}
+                --set-default QT_QPA_PLATFORM xcb
+              ''}
+            )
+            makeWrapper ${if isDarwin then "${macosLauncher}/bin/deimos-launcher" else "${pythonEnv}/bin/python3"} \
               $out/bin/deimos \
               --add-flags "$out/share/deimos/Deimos.py" \
               --chdir "$out/share/deimos" \
               --prefix PYTHONPATH : "$out/share/deimos/src/linux_backend" \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.xdotool pkgs.util-linux python ]} \
-              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.gnutls pkgs.freetype pkgs.fontconfig ]} \
-              --set-default QT_QPA_PLATFORM xcb \
-              "''${qtWrapperArgs[@]}"
+              --prefix PATH : ${pkgs.lib.makeBinPath (linuxTools ++ [ pythonEnv ])} \
+              "''${platformArgs[@]}" "''${qtWrapperArgs[@]}"
 
             runHook postInstall
           '';
@@ -227,15 +281,15 @@
             description = "Wizard101 automation tool";
             homepage = "https://github.com/Deimos-Wizard101/Deimos-Wizard101";
             license = licenses.gpl3Only;
-            platforms = platforms.linux;
+            platforms = flake-utils.lib.defaultSystems;
             mainProgram = "deimos";
           };
         };
 
         devShells.default = pkgs.mkShell {
           inputsFrom = [ self.packages.${system}.default ];
-          packages = [ (python.withPackages (_: pythonDeps)) pkgs.xdotool pkgs.util-linux pkgs.cargo pkgs.rustc ];
-          QT_QPA_PLATFORM = "xcb";
+          packages = [ pythonEnv pkgs.cargo pkgs.rustc ] ++ linuxTools;
+          QT_QPA_PLATFORM = if isDarwin then "cocoa" else "xcb";
         };
       });
 }
