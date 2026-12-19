@@ -478,6 +478,30 @@ class HookHandler(MemoryReader):
             logger.info(f"[hook check]   {name}: {report[name]}")
         return report
 
+    async def _wait_for_macos_ready(self, timeout=None):
+        async def wait():
+            readers = (
+                self.read_current_client_base,
+                self.read_current_player_base,
+                self.read_current_player_stat_base,
+                self.read_current_root_window_base,
+                self.read_current_render_context_base,
+            )
+            while True:
+                try:
+                    ready = True
+                    for reader in readers:
+                        if not await reader():
+                            ready = False
+                            break
+                    if ready:
+                        return
+                except HookNotReady:
+                    pass
+                await asyncio.sleep(0.1)
+
+        await asyncio.wait_for(wait(), timeout)
+
     async def activate_all_hooks(
         self, *, wait_for_ready: bool = True, timeout: float = None
     ):
@@ -495,10 +519,8 @@ class HookHandler(MemoryReader):
         # them for full feature parity: root-window and render-context (which have no
         # camera-free path and are needed by the GUI's window-tree reads, e.g.
         # is_free/freecam), drops / auto-puzzle / snapback, and the quest arrow.
-        # Don't block on wait_for_ready: the event hooks (a drop, a snapback, the
-        # quest arrow) are legitimately 0 until the event, so waiting would hang; the
-        # per-frame capture hooks (root window, render context) fill within a frame,
-        # well before the user interacts.
+        # Event hooks can stay empty until their event; readiness only depends
+        # on the player/client and per-frame UI pointers.
         if sys.platform == "darwin":
             # Batch every hook's jump write into one guest W^X RPC. Each install is
             # otherwise its own RPC that waits ~seconds for the backgrounded game to
@@ -516,6 +538,8 @@ class HookHandler(MemoryReader):
                 await self.activate_server_move_snapback_hook(wait_for_ready=False)
             finally:
                 await self._flush_code_batch()
+            if wait_for_ready:
+                await self._wait_for_macos_ready(timeout)
             return
 
         # Resolve the autobot (code cave) up front. Its scan also detects which
