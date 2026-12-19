@@ -95,6 +95,8 @@ class HookHandler(MemoryReader):
         super().__init__(process)
 
         self.client = client
+        # Class metadata belongs to the attached process, not transient wrappers.
+        self._type_name_cache = {}
 
         self._autobot_address = None
         self._autobot_lock = None

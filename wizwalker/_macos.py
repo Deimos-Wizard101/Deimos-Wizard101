@@ -128,8 +128,8 @@ _WINDOW_OWNER_CACHE: dict = {}
 def _find_game_window(win: int):
     """The CGWindowList entry for the game whose Wine pid is `win` (== handle).
 
-    Matches the macOS window-owner pid first; else the largest on-screen window
-    titled 'Wizard101'. Returns the window-info dict or None.
+    Matches the macOS window-owner pid first; otherwise accepts only an
+    unambiguous, unclaimed 'Wizard101' window. Returns its info dict or None.
     """
     import Quartz  # noqa: F401
 
@@ -142,8 +142,8 @@ def _find_game_window(win: int):
     want_pids = {owner} if owner else set()
     want_pids.add(win)
 
-    best = None
-    best_area = -1
+    owned = []
+    titled = []
     for w in wins:
         bounds = w.get("kCGWindowBounds")
         if not bounds:
@@ -151,10 +151,15 @@ def _find_game_window(win: int):
         area = float(bounds.get("Width", 0)) * float(bounds.get("Height", 0))
         owner_pid = w.get("kCGWindowOwnerPID")
         name = w.get("kCGWindowName") or ""
-        is_match = owner_pid in want_pids or ("Wizard101" in name and area > 10000)
-        if is_match and area > best_area:
-            best = w
-            best_area = area
+        if owner_pid in want_pids:
+            owned.append((area, w))
+        elif "Wizard101" in name and area > 10000:
+            titled.append(w)
+    # Never let another account's larger window override a PID match. A title
+    # alone cannot identify the right account when several clients are open.
+    best = max(owned, key=lambda item: item[0])[1] if owned else None
+    if best is None and len(titled) == 1 and titled[0].get("kCGWindowOwnerPID") not in _WINDOW_OWNER_CACHE.values():
+        best = titled[0]
     if best is not None:
         _WINDOW_OWNER_CACHE[win] = best.get("kCGWindowOwnerPID")
     return best
@@ -170,6 +175,44 @@ def window_rect(win: int):
         return (int(b["X"]), int(b["Y"]), int(b["Width"]), int(b["Height"]))
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def set_window_geometry(win: int, x: int, y: int, w: int, h: int):
+    """Move and resize this account's native window through Accessibility."""
+    from ApplicationServices import (
+        AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
+        AXUIElementSetAttributeValue, AXValueCreate, AXValueGetValue,
+        kAXValueCGPointType, kAXValueCGSizeType,
+    )
+
+    info = _find_game_window(win)
+    if info is None:
+        raise RuntimeError(f"Cannot identify the macOS window for PID {win}")
+    app = AXUIElementCreateApplication(int(info["kCGWindowOwnerPID"]))
+    error, windows = AXUIElementCopyAttributeValue(app, "AXWindows", None)
+    if error or not windows:
+        raise RuntimeError(f"Cannot access game windows (Accessibility error {error})")
+    bounds = info["kCGWindowBounds"]
+    target = (bounds["X"], bounds["Y"], bounds["Width"], bounds["Height"])
+    matches = []
+    for window in windows:
+        ep, position = AXUIElementCopyAttributeValue(window, "AXPosition", None)
+        es, size = AXUIElementCopyAttributeValue(window, "AXSize", None)
+        if ep or es:
+            continue
+        okp, point = AXValueGetValue(position, kAXValueCGPointType, None)
+        oks, extent = AXValueGetValue(size, kAXValueCGSizeType, None)
+        if okp and oks and all(abs(a - b) < 2 for a, b in zip((*point, *extent), target)):
+            matches.append(window)
+    if len(matches) != 1:
+        raise RuntimeError(f"Cannot uniquely identify the Accessibility window for PID {win}")
+    for attribute, kind, value in (
+        ("AXSize", kAXValueCGSizeType, (float(w), float(h))),
+        ("AXPosition", kAXValueCGPointType, (float(x), float(y))),
+    ):
+        error = AXUIElementSetAttributeValue(matches[0], attribute, AXValueCreate(kind, value))
+        if error:
+            raise RuntimeError(f"Setting {attribute} failed (Accessibility error {error})")
 
 
 def get_foreground_window() -> Optional[int]:
