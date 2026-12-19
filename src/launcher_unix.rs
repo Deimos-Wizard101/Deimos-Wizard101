@@ -226,13 +226,37 @@ fn game_pids() -> Vec<u32> {
 
 #[cfg(target_os = "macos")]
 fn game_pids() -> Vec<u32> {
-    output("ps", &["-axww", "-o", "pid=,comm="])
+    mac_game_pids(&output("ps", &["-axww", "-o", "pid=,command="]))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_game_pids(snapshot: &str) -> Vec<u32> {
+    // Match wizwalker's argv[0] lookup. Wine's executable (comm) can remain a
+    // loader even when its argument vector identifies WizardGraphicalClient.exe.
+    snapshot
         .lines()
         .filter_map(|line| {
             let (pid, command) = line.trim().split_once(char::is_whitespace)?;
-            is_game(command.trim()).then(|| pid.parse().ok()).flatten()
+            is_game(command.split_whitespace().next()?)
+                .then(|| pid.parse().ok())
+                .flatten()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mac_processes_match_argv_zero_not_arguments() {
+        let snapshot = "\
+  101 /tmp/winetemp/WizardGraphicalClient.exe -L login.us.wizard101.com 12000\n\
+  102 WizardGraphicalClient.exe -ST -L login.us.wizard101.com 12000\n\
+  103 /usr/bin/grep WizardGraphicalClient.exe\n\
+  104 /usr/bin/python3 script.py WizardGraphicalClient.exe\n\
+  105 /tmp/winetemp/wizardgraphicalclient.EXE\n\
+  106 /Applications/Wizard101.app/wine /game/WizardGraphicalClient.exe\n";
+        assert_eq!(super::mac_game_pids(snapshot), vec![101, 102, 105]);
+    }
 }
 
 fn output(program: &str, args: &[&str]) -> String {
