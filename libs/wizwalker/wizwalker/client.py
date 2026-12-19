@@ -270,7 +270,7 @@ class Client:
         """
         # Resolve the type dump here so a missing or unbuildable one is a single
         # clear error at attach rather than one at every member-name read.
-        get_type_dump()
+        get_type_dump(self._pymem)
 
         await self.hook_handler.activate_all_hooks(
             wait_for_ready=wait_for_ready, timeout=timeout
