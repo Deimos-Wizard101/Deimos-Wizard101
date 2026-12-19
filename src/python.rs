@@ -168,7 +168,7 @@ fn login_handle(handle: isize, username: &str, password: &str) -> Result<isize, 
     launcher::enable_window(handle, true);
     result?;
     #[cfg(target_os = "macos")]
-    eprintln!("wizlaunch: native login dispatcher returned for PID {pid}");
+    eprintln!("wizlaunch: game confirmed authentication for PID {pid}");
     // Wine can replace its splash window while the game initializes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let handle = launcher::get_wizard_handles().into_iter()
