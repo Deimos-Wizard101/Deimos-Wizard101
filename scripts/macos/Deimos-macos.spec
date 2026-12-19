@@ -6,11 +6,20 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 root = Path(SPECPATH).parents[1]
 sys.path.insert(0, str(root / 'src/linux_backend'))
+sys.path.insert(0, str(root / 'scripts/macos'))
+from collect_wizwalker import collect_wizwalker
 info = json.loads(Path(os.environ['DEIMOS_BUNDLE_INFO']).read_text())
 hidden = ['zhol', 'kinif', 'wizlaunch', 'objc', 'Foundation', 'AppKit', 'Quartz', 'ApplicationServices']
 data = [(str(root / 'locale'), 'locale'), (str(root / 'Deimos-logo.png'), '.')]
 binaries = []
-for package in ('wizwalker', 'wizwalker.extensions.wizsprinter', 'lark', 'katsuba', 'wiztype', 'keystone'):
+# Importing wizwalker during discovery initializes its platform runtime inside
+# PyInstaller's isolated child. Walk its installed namespace (including the
+# separate wizsprinter distribution) without executing those imports.
+walker_modules, walker_data, walker_binaries = collect_wizwalker(sys.path)
+hidden += walker_modules
+data += walker_data
+binaries += walker_binaries
+for package in ('lark', 'katsuba', 'wiztype', 'keystone'):
     hidden += collect_submodules(package)
     data += collect_data_files(package, include_py_files=package.startswith('wizwalker.extensions'))
     binaries += collect_dynamic_libs(package)

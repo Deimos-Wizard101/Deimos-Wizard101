@@ -11,12 +11,42 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'macos'))
 from build_app import bundle_info
+from collect_wizwalker import collect_wizwalker
 from bundle_tools import check_portable, TEST_ID
 from test_updates import appcast, update_confirmed, SPARKLE_NS
 
 
 class BundleTests(unittest.TestCase):
     key = base64.b64encode(bytes(range(32))).decode()
+
+    def test_wizwalker_discovery_does_not_import_and_keeps_extension_overlay(self):
+        with TemporaryDirectory() as directory:
+            first = Path(directory) / 'first'
+            second = Path(directory) / 'second'
+            package = first / 'wizwalker'
+            package.mkdir(parents=True)
+            (package / '__init__.py').write_text('raise SystemExit(1)')
+            (package / 'client.py').write_text('raise RuntimeError("must not import")')
+            extension = second / 'wizwalker/extensions/wizsprinter'
+            extension.mkdir(parents=True)
+            (extension / '__init__.py').write_text('raise SystemExit(1)')
+            (extension / 'combat.py').write_text('')
+            (extension / 'zones.json').write_text('{}')
+            (extension / '__pycache__').mkdir()
+            (extension / '__pycache__/combat.pyc').write_bytes(b'cache')
+            modules, data, binaries = collect_wizwalker([first, second, first])
+            self.assertIn('wizwalker.client', modules)
+            self.assertIn('wizwalker.extensions.wizsprinter.combat', modules)
+            self.assertEqual(len(modules), len(set(modules)))
+            self.assertEqual({Path(src).name for src, _ in data},
+                             {'__init__.py', 'combat.py', 'zones.json'})
+            self.assertEqual(len(data), 3)
+            self.assertEqual(binaries, [])
+
+    def test_wizwalker_discovery_rejects_missing_install(self):
+        with TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, 'Installed wizwalker'):
+                collect_wizwalker([directory])
 
     def test_production_metadata_has_no_test_transport_exception(self):
         info = bundle_info('3.14.1', self.key, 'https://example.com/appcast.xml')

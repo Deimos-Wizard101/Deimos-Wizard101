@@ -13,6 +13,8 @@ if '--deimos-bundle-check' in sys.argv:
     import zhol
     import kinif
     import wizlaunch
+    import wizwalker
+    import wizwalker.extensions.wizsprinter.resolution_hook
     import katsuba.op
     import wiztype
     import keystone
