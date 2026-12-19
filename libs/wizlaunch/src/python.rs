@@ -162,9 +162,13 @@ fn configured_steam(nickname: &str) -> Result<bool, VaultError> {
 fn login_handle(handle: isize, username: &str, password: &str) -> Result<isize, VaultError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let pid = launcher::get_window_pid(handle);
+    #[cfg(target_os = "macos")]
+    eprintln!("wizlaunch: paired game PID {pid}; starting native login");
     let result = login::login_to_instance(handle, username, password);
     launcher::enable_window(handle, true);
     result?;
+    #[cfg(target_os = "macos")]
+    eprintln!("wizlaunch: native login dispatcher returned for PID {pid}");
     // Wine can replace its splash window while the game initializes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let handle = launcher::get_wizard_handles().into_iter()
@@ -263,11 +267,12 @@ fn launch_instances(
         // Collect the new windows as clients finish loading (in parallel), pairing
         // each to its account by the spawning PID.
         let mut handle_for_nick: HashMap<String, isize> = HashMap::new();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut leftover_handles: Vec<isize> = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         while handle_for_nick.len() < want && std::time::Instant::now() < deadline {
             for h in launcher::get_wizard_handles() {
-                if !known.insert(h) {
+                if known.contains(&h) {
                     continue; // already seen (pre-existing or handled)
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -276,9 +281,18 @@ fn launch_instances(
                 let pid = launcher::get_window_pid(h);
                 match pid_to_nick.remove(&pid) {
                     Some(nick) => {
+                        known.insert(h);
                         handle_for_nick.insert(nick, h);
                     }
-                    None => leftover_handles.push(h),
+                    None => {
+                        // Wine can expose its PID before its launch identity is
+                        // readable. Retry it; never assign credentials by order.
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        {
+                            known.insert(h);
+                            leftover_handles.push(h);
+                        }
+                    }
                 }
             }
             if handle_for_nick.len() < want {
@@ -310,8 +324,10 @@ fn launch_instances(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !pid_to_nick.is_empty() {
             return Err(VaultError::LaunchTimeout(format!(
-                "No matching game windows for: {}. Check Proton/Wine startup output.",
-                pid_to_nick.values().cloned().collect::<Vec<_>>().join(", ")
+                "No matching game windows for: {}. Detected game PIDs: {:?}. Check Proton/Wine startup output.",
+                pid_to_nick.values().cloned().collect::<Vec<_>>().join(", "),
+                launcher::get_wizard_handles().into_iter()
+                    .map(launcher::get_window_pid).collect::<Vec<_>>()
             )));
         }
 
