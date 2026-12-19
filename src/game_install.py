@@ -96,12 +96,12 @@ def configure_game_install(path):
         if not app:
             continue
         for directory, files in _walk(app / "Contents"):
-            if directory.name == "bin":
-                for name in ("wine", "wine64"):
-                    candidate = directory / name
-                    if name in files and os.access(candidate, os.X_OK):
-                        runner = candidate
-                        break
+            # The official wrapper keeps wine in Wizard101/, not bin/.
+            for name in ("wine", "wine64"):
+                candidate = directory / name
+                if name in files and candidate.is_file() and os.access(candidate, os.X_OK):
+                    runner = candidate
+                    break
             if runner:
                 break
         if runner:

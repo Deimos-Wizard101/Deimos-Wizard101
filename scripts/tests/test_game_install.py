@@ -48,6 +48,28 @@ class GameInstallTests(unittest.TestCase):
         game_install.configure_game_install(game)
         self.assertEqual(os.environ["WIZLAUNCH_WINE"], str(self.runner))
 
+    def test_official_runtime_outside_bin(self):
+        self.runner.unlink()
+        runtime = self.app / "Contents/SharedSupport/wizard101"
+        runner = runtime / "Wizard101/wine"
+        runner.parent.mkdir()
+        runner.touch(mode=0o755)
+        # These are library directories, not launchers.
+        (runtime / "lib/wine").mkdir(parents=True)
+        (runtime / "lib64/wine").mkdir(parents=True)
+        template = self.install(runtime / "support/wizard101")
+        user_game = self.install(
+            self.home / "Library/Application Support/Wizard101/Bottles/wizard101"
+        )
+        for selected, expected in ((self.app, template), (user_game, user_game)):
+            with self.subTest(selected=selected):
+                self.assertEqual(game_install.configure_game_install(selected), expected)
+                self.assertEqual(os.environ["WIZLAUNCH_WINE"], str(runner))
+                prefix = next(p.parent for p in expected.parents if p.name == "drive_c")
+                self.assertEqual(os.environ["WIZLAUNCH_PREFIX"], str(prefix))
+                self.assertEqual(os.environ["CX_BOTTLE"], "wizard101")
+                self.assertEqual(os.environ["CX_BOTTLE_PATH"], str(prefix.parent))
+
     def test_saved_bundle_with_external_drive_link(self):
         prefix = self.home / "bottle"
         game = self.install(prefix)
