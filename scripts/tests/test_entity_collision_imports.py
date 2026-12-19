@@ -2,11 +2,30 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from katsuba.op import Object
 from src import entity_collision as collision
 
 
 class CollisionDependencyTests(unittest.TestCase):
+    def test_mac_footprint_cache_saves_in_user_library(self):
+        with TemporaryDirectory() as home, patch.dict(os.environ, {'HOME': home}), \
+                patch('appdirs.system', 'darwin'), \
+                patch.object(collision.os, 'getcwd', side_effect=AssertionError('installation directory')):
+            path = collision._footprint_cache_path('r1.Wizard_Test')
+            self.assertEqual(path, Path(home) / 'Library/Caches/Deimos/footprint_cache/r1_Wizard_Test.json')
+            resolver = collision._Resolver()
+            resolver._cache_file = path
+            resolver._hull_cache['example.nif'] = [(1, 2), (3, 4)]
+            resolver._cache_dirty = True
+            resolver._save_footprint_cache()
+            self.assertFalse(resolver._cache_dirty)
+            loaded = collision._Resolver()
+            loaded._cache_file = path
+            loaded._load_footprint_cache()
+            self.assertEqual(loaded._hull_cache, resolver._hull_cache)
+
     @unittest.skipUnless(os.environ.get('WIZLAUNCH_GAME_PATH') and
                          os.environ.get('DEIMOS_TEST_TYPE_LIST'),
                          'requires local game archives and a matching type dump')

@@ -4,6 +4,7 @@ import os
 import re
 import threading
 from pathlib import Path
+from appdirs import user_cache_dir
 from xml.etree import ElementTree as etree
 
 from loguru import logger
@@ -267,9 +268,8 @@ def _teleporter_model_asset(name: str) -> str | None:
 
 
 def _footprint_cache_path(revision: str) -> Path:
-    """Writable, per-revision footprint cache location (alongside Deimos settings)."""
-    appdata = os.environ.get("APPDATA", "")
-    base = Path(appdata) / "Deimos" if appdata else Path(os.getcwd())
+    """Per-user cache, independent of the read-only application installation."""
+    base = Path(user_cache_dir("Deimos", appauthor=False))
     return base / "footprint_cache" / (revision.replace(".", "_") + ".json")
 
 

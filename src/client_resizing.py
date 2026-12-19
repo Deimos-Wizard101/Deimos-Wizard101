@@ -791,6 +791,7 @@ if sys.platform != "win32":
             self._sizes: dict[int, tuple] = {}
             self._pending: dict[int, tuple] = {}
             self._applied: set[int] = set()            # hwnd whose target res is applied
+            self._placed: set[int] = set()             # Mac placement already submitted
             self._clients: dict[int, object] = {}      # hwnd -> client (for frustum restore)
             self._keep_alive: set[int] = set()
             self._install_locks: dict[int, asyncio.Lock] = {}
@@ -966,6 +967,7 @@ if sys.platform != "win32":
                     self._targets[hwnd] = saved
                     self._unconfigured.discard(hwnd)
                     self._applied.discard(hwnd)
+                    self._placed.discard(hwnd)
             if hwnd in self._applied:
                 return
             target = self._targets.get(hwnd)
@@ -983,7 +985,12 @@ if sys.platform != "win32":
             forcer = self._forcers.get(hwnd)
             if forcer is None or not await forcer._manager_address():
                 return
-            rect = await self._place_window(hwnd, target)
+            if sys.platform == "darwin" and hwnd in self._placed:
+                rect = _wm.window_rect(hwnd)
+            else:
+                rect = await self._place_window(hwnd, target)
+                if sys.platform == "darwin" and rect is not None:
+                    self._placed.add(hwnd)
             if rect is None:
                 return
             # Keep the accepted geometry, not the impossible saved request.
@@ -1006,11 +1013,19 @@ if sys.platform != "win32":
             if not await forcer.wait_applied():
                 await forcer.release()
                 raise RuntimeError("Game did not apply the requested video mode")
-            # The game's mode apply can restore its old window geometry.
-            final_rect = await self._place_window(hwnd, target)
+            if sys.platform == "darwin":
+                # A mode reset and SetWindowPos both generate Wine resize events.
+                # Feeding each result back into the other creates a resize loop.
+                # Release the override before restoring placement, then leave
+                # subsequent native resize events to the game's own handler.
+                await forcer.release()
+                final_rect = await self._place_window(hwnd, target)
+            else:
+                # The game's mode apply can restore its old window geometry.
+                final_rect = await self._place_window(hwnd, target)
             if final_rect is None:
                 return
-            if final_rect[2:] != rect[2:]:
+            if sys.platform != "darwin" and final_rect[2:] != rect[2:]:
                 await forcer.release()
                 self._defer_resize(hwnd, final_rect, target)
                 return
@@ -1054,7 +1069,10 @@ if sys.platform != "win32":
                         self._pending[hwnd] = (rect[2:], ticks)
                         if ticks >= _STABLE_TICKS:
                             self._targets[hwnd] = (*rect, *self._targets[hwnd][4:])
-                            self._applied.discard(hwnd)
+                            if sys.platform == "darwin":
+                                self._sizes[hwnd] = rect[2:]
+                            else:
+                                self._applied.discard(hwnd)
                             self._pending.pop(hwnd, None)
                     else:
                         self._pending.pop(hwnd, None)
@@ -1107,6 +1125,7 @@ if sys.platform != "win32":
                 if not self._accept_client(client, hwnd):
                     return False
                 self._targets[hwnd] = target
+                self._placed.discard(hwnd)
                 self._unconfigured.discard(hwnd)
                 self._settling.discard(hwnd)
                 self._applied.discard(hwnd)
@@ -1151,6 +1170,7 @@ if sys.platform != "win32":
             self._settling.discard(hwnd)
             self._unconfigured.discard(hwnd)
             self._applied.discard(hwnd)
+            self._placed.discard(hwnd)
             self._sizes.pop(hwnd, None)
             _native_client_sizes.pop(hwnd, None)
             self._pending.pop(hwnd, None)

@@ -120,6 +120,64 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.forcer.force.await_count, 2)
 
     @patch.object(resizing.sys, 'platform', 'darwin')
+    async def test_mac_mode_resize_is_not_fed_back_into_placement(self):
+        async def place(x, y, width, height):
+            if self.forcer.wait_applied.await_count:
+                self.assertEqual(self.forcer.release.await_count,
+                                 self.forcer.wait_applied.await_count)
+            self.rect = (x - 8, y - 31, width + 16, height + 39)
+
+        self.forcer.place_window = AsyncMock(side_effect=place)
+        self.forcer.window_info.return_value = (
+            (20, 30, 660, 1030), (28, 61, 652, 1022), 0x50000,
+        )
+
+        async def mode_applied():
+            self.rect = (20, 30, 656, 1039)
+            return True
+
+        self.forcer.wait_applied.side_effect = mode_applied
+        await self.apply()
+        self.forcer.release.assert_awaited_once()
+        self.assertIn(100, self.manager._applied)
+        self.assertEqual(self.rect, (20, 30, 640, 1000))
+        placements = self.forcer.place_window.await_count
+        self.assertEqual(placements, 2)
+        # Delayed mode notifications and a later user drag must not rearm the
+        # mode/placement cycle, even when the sizes alternate for several ticks.
+        for size in ((640, 1000), (656, 1039), (1200, 600)):
+            self.rect = (20, 30, *size)
+            for _ in range(4):
+                await self.manager.tick([self.client], True)
+        self.assertEqual(self.forcer.place_window.await_count, placements)
+        self.forcer.force.assert_awaited_once()
+        self.assertEqual(self.manager._sizes[100], (1200, 600))
+        resizing.correct_aspect.assert_awaited()
+        # A fresh explicit account request is still actionable.
+        await self.apply()
+        self.assertEqual(self.forcer.place_window.await_count, placements * 2)
+        self.assertEqual(self.forcer.force.await_count, 2)
+        resizing._native_client_sizes.pop(100, None)
+
+    @patch.object(resizing.sys, 'platform', 'darwin')
+    async def test_mac_settling_does_not_repeat_account_placement(self):
+        self.forcer.window_info.return_value = (
+            (20, 30, 660, 1030), (28, 61, 652, 1022), 0,
+        )
+        async def place(hwnd, target):
+            previous = self.rect
+            self.rect = (20, 30, 800, 600)
+            return previous
+        with patch.object(self.manager, '_place_window', side_effect=place) as placement:
+            await self.apply()
+            for _ in range(5):
+                await self.manager.tick([self.client], True)
+            self.assertEqual(placement.await_count, 2)
+        self.assertIn(100, self.manager._applied)
+        self.forcer.force.assert_awaited_once()
+        resizing._native_client_sizes.pop(100, None)
+
+    @patch.object(resizing.sys, 'platform', 'darwin')
     async def test_native_client_area_excludes_window_frame(self):
         self.forcer.place_window = AsyncMock()
         self.forcer.window_info.return_value = (
