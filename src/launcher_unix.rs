@@ -70,8 +70,9 @@ pub(crate) fn wine_command() -> Result<Command, VaultError> {
         )));
     }
     let mut cmd = Command::new(&runner);
-    // CrossOver needs its bottle configuration, not just Wine's WINEPREFIX.
-    if runner.ends_with("CrossOver/bin/wine") {
+    // The official Wizard101 bundle uses the same wrapper in Wizard101/wine;
+    // its directory name is not a reliable way to identify CrossOver.
+    if is_crossover_wrapper(&runner) {
         let bottle = prefix
             .file_name()
             .ok_or_else(|| VaultError::LaunchFailed("invalid bottle path".into()))?;
@@ -82,6 +83,29 @@ pub(crate) fn wine_command() -> Result<Command, VaultError> {
     }
     cmd.env("WINEPREFIX", prefix);
     Ok(cmd)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_crossover_wrapper(runner: &Path) -> bool {
+    use std::io::Read;
+    let mut header = String::new();
+    std::fs::File::open(runner)
+        .and_then(|file| file.take(8192).read_to_string(&mut header))
+        .is_ok()
+        && header.starts_with("#!/usr/bin/perl")
+        && header.contains("use CXUtils;")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn configure_wine_launch(cmd: &mut Command, bin: &Path, token: &str) {
+    if is_crossover_wrapper(Path::new(cmd.get_program())) {
+        // CrossOver manages the child's environment and directory separately
+        // from the wrapper's. The pairing marker must reach the game itself.
+        cmd.arg("--env")
+            .arg(format!("{LAUNCH_TOKEN}={token}"))
+            .arg("--workdir")
+            .arg(bin);
+    }
 }
 
 pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u32, VaultError> {
@@ -176,6 +200,8 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
         std::process::id(),
         NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
     );
+    #[cfg(target_os = "macos")]
+    configure_wine_launch(&mut cmd, &bin, &token);
     cmd.arg(exe);
     if steam {
         cmd.arg("-ST");
@@ -246,6 +272,38 @@ fn mac_game_pids(snapshot: &str) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_crossover_receives_child_environment_and_directory() {
+        let root = env::temp_dir().join(format!(
+            "wizlaunch-wrapper-{}-{}", std::process::id(),
+            NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed)
+        ));
+        let runner = root.join("Wizard101.app/Contents/SharedSupport/wizard101/Wizard101/wine");
+        std::fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        std::fs::write(&runner, "#!/usr/bin/perl\nuse warnings;\nuse strict;\nuse CXUtils;\n").unwrap();
+        let bin = root.join("bottle/drive_c/Program Files/Wizard101/Bin");
+        for token in ["100-1", "100-2"] {
+            let mut cmd = Command::new(&runner);
+            configure_wine_launch(&mut cmd, &bin, token);
+            cmd.arg(bin.join(GAME_EXE)).args(["-L", "login.us.wizard101.com", "12000"]);
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args, vec![
+                "--env".to_string(), format!("{LAUNCH_TOKEN}={token}"),
+                "--workdir".to_string(), bin.to_string_lossy().into_owned(),
+                bin.join(GAME_EXE).to_string_lossy().into_owned(),
+                "-L".to_string(), "login.us.wizard101.com".to_string(), "12000".to_string(),
+            ]);
+        }
+        // A native Wine executable must not receive CrossOver-only options.
+        std::fs::write(&runner, b"\xcf\xfa\xed\xfe").unwrap();
+        let mut native = Command::new(&runner);
+        configure_wine_launch(&mut native, &bin, "100-3");
+        assert_eq!(native.get_args().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn mac_processes_match_argv_zero_not_arguments() {
         let snapshot = "\
