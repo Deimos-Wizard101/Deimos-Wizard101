@@ -1019,6 +1019,7 @@ if sys.platform != "win32":
                 # Release the override before restoring placement, then leave
                 # subsequent native resize events to the game's own handler.
                 await forcer.release()
+                await forcer.enable_sizing()
                 final_rect = await self._place_window(hwnd, target)
             else:
                 # The game's mode apply can restore its old window geometry.

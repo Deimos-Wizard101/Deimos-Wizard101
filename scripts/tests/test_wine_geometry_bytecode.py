@@ -94,6 +94,17 @@ class WineGeometryBytecodeTests(unittest.TestCase):
             for _ in range(10):
                 frame()
             self.assertEqual(calls.value, expected_calls)
+            # Re-enable explicitly after a video-mode reset, without restarting
+            # continuous style enforcement or replaying the placement command.
+            struct.pack_into('<I', state, 0, 1)
+            frame()
+            self.assertEqual(struct.unpack_from('<I', state, 0)[0], 3)
+            self.assertEqual(struct.unpack_from('<I', state, 80)[0], 0)
+            expected_calls += 0 if style else 1
+            self.assertEqual(calls.value, expected_calls)
+            for _ in range(10):
+                frame()
+            self.assertEqual(calls.value, expected_calls)
         finally:
             for block in blocks:
                 block.close()

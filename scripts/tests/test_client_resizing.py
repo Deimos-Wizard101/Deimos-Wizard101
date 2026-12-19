@@ -68,6 +68,7 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
             force=AsyncMock(return_value=True),
             wait_applied=AsyncMock(return_value=True),
             release=AsyncMock(),
+            enable_sizing=AsyncMock(),
             window_info=AsyncMock(return_value=None),
         )
         self.manager._forcers[100] = self.forcer
@@ -125,6 +126,8 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
             if self.forcer.wait_applied.await_count:
                 self.assertEqual(self.forcer.release.await_count,
                                  self.forcer.wait_applied.await_count)
+                self.assertEqual(self.forcer.enable_sizing.await_count,
+                                 self.forcer.wait_applied.await_count)
             self.rect = (x - 8, y - 31, width + 16, height + 39)
 
         self.forcer.place_window = AsyncMock(side_effect=place)
@@ -139,6 +142,7 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.forcer.wait_applied.side_effect = mode_applied
         await self.apply()
         self.forcer.release.assert_awaited_once()
+        self.forcer.enable_sizing.assert_awaited_once()
         self.assertIn(100, self.manager._applied)
         self.assertEqual(self.rect, (20, 30, 640, 1000))
         placements = self.forcer.place_window.await_count
@@ -152,6 +156,7 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.forcer.place_window.await_count, placements)
         self.forcer.force.assert_awaited_once()
         self.assertEqual(self.manager._sizes[100], (1200, 600))
+        self.forcer.enable_sizing.assert_awaited_once()
         resizing.correct_aspect.assert_awaited()
         # A fresh explicit account request is still actionable.
         await self.apply()
