@@ -121,6 +121,7 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
 
     @patch.object(resizing.sys, 'platform', 'darwin')
     async def test_native_client_area_excludes_window_frame(self):
+        self.forcer.place_window = AsyncMock()
         self.forcer.window_info.return_value = (
             (20, 30, 660, 1030), (28, 61, 652, 1022), 0x50000,
         )
@@ -128,6 +129,27 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.forcer.force.assert_awaited_once_with(624, 961)
         self.manager._borders[100].update_rect.assert_awaited_with(20, 30, 660, 1030, resizing.RESIZE_MARGIN)
         self.assertEqual(resizing._client_size(100), (624, 961))
+        resizing._native_client_sizes.pop(100, None)
+
+    @patch.object(resizing.sys, 'platform', 'darwin')
+    async def test_mac_launch_queues_without_accessibility_until_wine_ready(self):
+        self.forcer.place_window = AsyncMock()
+        self.forcer._manager_address.return_value = 0
+        self.assertTrue(await self.apply())
+        self.geometry.assert_not_called()
+        self.forcer.place_window.assert_not_awaited()
+        self.assertIn(100, self.manager._targets)
+        self.forcer._manager_address.return_value = 123
+        self.forcer.window_info.return_value = ((20, 30, 660, 1030), (28, 61, 652, 1022), 0)
+        await self.manager.tick([self.client], True)
+        self.forcer.place_window.assert_awaited_with(28, 61, 624, 961)
+        self.assertIn(100, self.manager._applied)
+        placements = self.forcer.place_window.await_count
+        for _ in range(5):
+            await self.manager.tick([self.client], True)
+        self.assertEqual(self.forcer.place_window.await_count, placements)
+        self.forcer.force.assert_awaited_once_with(624, 961)
+        self.geometry.assert_not_called()
         resizing._native_client_sizes.pop(100, None)
 
     async def test_x11_resize_does_not_reuse_old_wine_snapshot(self):

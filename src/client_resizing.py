@@ -889,10 +889,24 @@ if sys.platform != "win32":
             if forcer is not None and hasattr(forcer, 'place_window') and await forcer._manager_address():
                 # The mode-check hook may run before Wine has identified a HWND.
                 # Wait for that capture instead of sending an unserviceable command.
-                if await forcer.window_info() is None:
+                info = await forcer.window_info()
+                if info is None:
                     return None
-                await forcer.place_window(x, y, w, h)
+                client_w, client_h = w, h
+                if sys.platform == "darwin":
+                    # CoreGraphics/saved layouts describe the outer frame; Wine
+                    # adds decorations to the client size passed to SetWindowPos.
+                    outer, client_rect, _ = info
+                    x += client_rect[0] - outer[0]
+                    y += client_rect[1] - outer[1]
+                    client_w = max(1, w - ((outer[2] - outer[0]) - (client_rect[2] - client_rect[0])))
+                    client_h = max(1, h - ((outer[3] - outer[1]) - (client_rect[3] - client_rect[1])))
+                await forcer.place_window(x, y, client_w, client_h)
             else:
+                if sys.platform == "darwin":
+                    # Queue startup placement until Wine captures its HWND. This
+                    # uses the same path as later resizes, without Accessibility.
+                    return None
                 await asyncio.to_thread(_wm.set_window_geometry, hwnd, x, y, w, h)
             # Accept a stable constrained size instead of waiting for an
             # impossible client area (e.g. monitor height minus decorations).
@@ -1097,6 +1111,9 @@ if sys.platform != "win32":
                 self._settling.discard(hwnd)
                 self._applied.discard(hwnd)
                 self._keep_alive.add(hwnd)
+                if sys.platform == "darwin":
+                    await self._apply_target_locked(client, hwnd)
+                    return True  # accepted; ticks finish placement once Wine is ready
                 rect = await self._place_window(hwnd, target)
                 if rect is None:
                     return False

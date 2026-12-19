@@ -204,7 +204,7 @@ async def _apply_account_window_config(client, handle, nick):
                 client, handle, x, y, w, h, rw, rh, locked, borderless):
             raise RuntimeError("Game window is not available for placement")
         logger.info(
-            f"Applied window config to '{nick}': window {w}x{h}, res {rw}x{rh} @ ({x},{y})"
+            f"Requested window config for '{nick}': window {w}x{h}, res {rw}x{rh} @ ({x},{y})"
             f"{', borderless' if borderless else ''}.")
     except Exception as e:
         logger.opt(exception=e).warning(f"Window config apply failed for '{nick}'")
