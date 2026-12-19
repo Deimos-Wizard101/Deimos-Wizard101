@@ -303,5 +303,10 @@
           packages = [ pythonEnv pkgs.cargo pkgs.rustc ] ++ linuxTools;
           QT_QPA_PLATFORM = if isDarwin then "cocoa" else "xcb";
         };
+
+        devShells.macos-bundle = pkgs.mkShell {
+          packages = [ (python.withPackages (_: pythonDeps ++ [ py.pyinstaller ])) ];
+          QT_QPA_PLATFORM = "cocoa";
+        };
       });
 }

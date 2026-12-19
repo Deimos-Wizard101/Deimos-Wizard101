@@ -90,6 +90,8 @@ def start() -> bool:
 
     def _init():
         global _controller, _started
+        if _started:
+            return
         bundle = NSBundle.bundleWithPath_(str(fw))
         if bundle is None or not bundle.load():
             logger.warning(f"Sparkle: failed to load framework at {fw}")
@@ -107,6 +109,20 @@ def start() -> bool:
         )
         _started = True
         logger.info("Sparkle updater started")
+        # Record framework startup after relaunch, rather than mistaking an
+        # on-disk replacement for a working app in the isolated update test.
+        main = NSBundle.mainBundle()
+        if main.bundleIdentifier() == "com.slackaduts.deimos.sparkletest":
+            receipt = main.objectForInfoDictionaryKey_("DeimosSparkleTestReceipt")
+            if receipt:
+                import json
+                try:
+                    Path(receipt).write_text(json.dumps({
+                        "version": str(main.objectForInfoDictionaryKey_("CFBundleVersion")),
+                        "app": str(main.bundlePath()),
+                    }))
+                except OSError as exc:
+                    logger.warning(f"Sparkle test receipt failed: {exc}")
 
     _on_main(_init)
     # _started is set on the main thread; report the attempt, not the result.
