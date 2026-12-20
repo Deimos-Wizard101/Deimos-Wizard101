@@ -4,7 +4,7 @@ On macOS the Wizard101 client runs as a Windows PE under Wine/CrossOver (x86-64
 via Rosetta 2) and is reached by pid through the Mach VM backend (see the
 zhol-backed ``pymem`` shim). There is no ``/proc`` and no ``xdotool``.
 
-Process discovery uses ``ps``. The memory/hook path is pid-based, so a "window
+Process discovery uses ``ps`` and native kernel argument vectors. The memory/hook path is pid-based, so a "window
 handle" is modeled here as the **pid** — which is all the hook/read/RPC path (and
 memory-only features such as freecam) needs. Real window geometry/focus
 (CoreGraphics ``CGWindowList``) and pointer/key input (``CGEvent``) are a later
@@ -30,36 +30,85 @@ _PS_TIMEOUT = 5
 
 
 # ---- process / instance ----
+_WINE_LOADERS = {"wine", "wine64", "wineloader", "wineloader64", "wine-preloader", "wine64-preloader"}
+
+
+def _basename(value):
+    return value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _game_argv(argv):
+    for _ in range(2):
+        if not argv or _basename(argv[0]) not in _WINE_LOADERS:
+            break
+        argv = argv[1:]
+    return bool(argv) and _basename(argv[0]).lower() == WIZARD_EXE.lower()
+
+
+def _decode_process_argv(raw):
+    import struct
+    if len(raw) < 4:
+        return []
+    argc = struct.unpack_from("=i", raw)[0]
+    if argc <= 0:
+        return []
+    try:
+        offset = raw.index(b"\0", 4)
+        while offset < len(raw) and raw[offset] == 0:
+            offset += 1
+        args = []
+        for _ in range(argc):
+            end = raw.index(b"\0", offset)
+            args.append(os.fsdecode(raw[offset:end]))
+            offset = end + 1
+        return args
+    except ValueError:
+        return []
+
+
+# Keep initialization lazy so importing the backend does not require macOS.
+def _process_argv(pid):
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    sysctl = libc.sysctl
+    sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                      ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    sysctl.restype = ctypes.c_int
+    maximum = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(maximum))
+    mib = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
+    if sysctl(mib, 2, ctypes.byref(maximum), ctypes.byref(size), None, 0) or maximum.value <= 0:
+        return []
+    raw = ctypes.create_string_buffer(maximum.value)
+    size = ctypes.c_size_t(len(raw))
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    if sysctl(mib, 3, raw, ctypes.byref(size), None, 0):
+        return []
+    return _decode_process_argv(raw.raw[:size.value])
+
+
 def get_wizard_pids() -> list:
-    """Pids of running Wizard101 clients, via ``ps`` (no ``/proc`` on macOS)."""
+    """Identify the game using native argv boundaries, including direct Wine loads."""
     try:
         out = subprocess.run(
-            ["ps", "-axww", "-o", "pid=,command="],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=_PS_TIMEOUT,
+            ["/bin/ps", "-axww", "-o", "pid=,comm="],
+            capture_output=True, text=True, check=False, timeout=_PS_TIMEOUT,
         ).stdout
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-    needle = WIZARD_EXE.lower()
     pids = []
     for line in out.splitlines():
-        line = line.strip()
-        if not line:
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
             continue
-        first, _, cmd = line.partition(" ")
-        cmd = cmd.strip()
-        if not first.isdigit() or not cmd:
+        pid, executable = int(fields[0]), fields[1]
+        base = _basename(executable)
+        if base.lower() != WIZARD_EXE.lower() and base not in _WINE_LOADERS:
             continue
-        # Key on argv[0]'s basename (like the Linux backend), not a substring of the
-        # whole command line — otherwise a grep/editor/Deimos that merely mentions
-        # the exe path would false-positive. Wine re-execs the client with the exe
-        # name as argv[0] (the winetemp hard-link), so its basename matches.
-        argv0 = cmd.split()[0]
-        base = argv0.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-        if base.lower() == needle:
-            pids.append(int(first))
+        # ps command output flattens spaces in paths and argument separators.
+        # Wine may keep wineloader64 as argv[0] with the game as its first operand.
+        if _game_argv(_process_argv(pid)):
+            pids.append(pid)
     return pids
 
 
