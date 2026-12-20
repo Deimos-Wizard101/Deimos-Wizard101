@@ -558,24 +558,44 @@ def _mouse_target(win: int, x: int, y: int):
     if info is None:
         raise RuntimeError(f"Cannot identify the macOS game window for PID {win}")
     bounds = info["kCGWindowBounds"]
-    return int(info["kCGWindowOwnerPID"]), (bounds["X"] + x, bounds["Y"] + y)
+    return int(info["kCGWindowOwnerPID"]), (bounds["X"] + x, bounds["Y"] + y), info
 
 
-def _mouse_event(pid, position, event_type, button):
+def _mouse_event(pid, position, event_type, button, window):
     import Quartz
-    event = Quartz.CGEventCreateMouseEvent(
-        _source(), event_type, Quartz.CGPointMake(*position), button
+    from AppKit import NSEvent
+    import time
+
+    bounds = window["kCGWindowBounds"]
+    number = int(window["kCGWindowNumber"])
+    # Process-directed CGEvents bypass WindowServer hit testing. Build an
+    # AppKit event with an explicit window and bottom-left local coordinates.
+    local = (position[0] - bounds["X"],
+             bounds["Height"] - (position[1] - bounds["Y"]))
+    native = NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+        event_type, local, 0, time.monotonic(), number, None, 0, 1,
+        1.0 if event_type in (Quartz.kCGEventLeftMouseDown,
+                             Quartz.kCGEventRightMouseDown,
+                             Quartz.kCGEventOtherMouseDown) else 0.0,
     )
-    if event is not None:
-        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, 1)
+    if native is None or native.CGEvent() is None:
+        raise RuntimeError("macOS could not create a window-targeted mouse event")
+    event = native.CGEvent()
+    Quartz.CGEventSetLocation(event, Quartz.CGPointMake(*position))
+    for field, value in (
+        (Quartz.kCGMouseEventButtonNumber, button),
+        (Quartz.kCGMouseEventWindowUnderMousePointer, number),
+        (Quartz.kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, number),
+    ):
+        Quartz.CGEventSetIntegerValueField(event, field, value)
     _post(event, pid)
 
 
 def synthetic_move(win: int, x: int, y: int):
     """Post window-relative motion to Wine's native window owner."""
     import Quartz
-    pid, position = _mouse_target(win, x, y)
-    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, Quartz.kCGMouseButtonLeft)
+    pid, position, window = _mouse_target(win, x, y)
+    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, Quartz.kCGMouseButtonLeft, window)
 
 
 def synthetic_click(win: int, x: int, y: int, button: int = 1, hold_ms: int = 40):
@@ -592,15 +612,18 @@ def synthetic_click(win: int, x: int, y: int, button: int = 1, hold_ms: int = 40
     }
     if button not in buttons:
         raise ValueError(f"Unsupported mouse button: {button}")
-    pid, position = _mouse_target(win, x, y)
+    pid, position, window = _mouse_target(win, x, y)
+    logger.debug("macOS click: game PID {}, owner {}, window {}, client ({}, {}), screen {}, bounds {}",
+                 win, pid, window["kCGWindowNumber"], x, y, position, window["kCGWindowBounds"])
     _ensure_game_key(pid)
     cg_button, down, up = buttons[button]
-    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, cg_button)
-    _mouse_event(pid, position, down, cg_button)
+    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, cg_button, window)
+    time.sleep(0.02)  # let Wine process hover before the button press
+    _mouse_event(pid, position, down, cg_button, window)
     try:
         time.sleep(max(hold_ms, 1) / 1000)
     finally:
-        _mouse_event(pid, position, up, cg_button)
+        _mouse_event(pid, position, up, cg_button, window)
 
 
 # ---- install path ----
