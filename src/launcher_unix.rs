@@ -273,22 +273,85 @@ fn game_pids() -> Vec<u32> {
 
 #[cfg(target_os = "macos")]
 fn game_pids() -> Vec<u32> {
-    mac_game_pids(&output("ps", &["-axww", "-o", "pid=,command="]))
+    mac_game_pids(&output("/bin/ps", &["-axww", "-o", "pid=,comm="]), mac_process_argv)
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn mac_game_pids(snapshot: &str) -> Vec<u32> {
-    // Match wizwalker's argv[0] lookup. Wine's executable (comm) can remain a
-    // loader even when its argument vector identifies WizardGraphicalClient.exe.
+fn native_wine_loader(path: &str) -> bool {
+    matches!(path.rsplit('/').next().unwrap_or(""),
+        "wine" | "wine64" | "wineloader" | "wineloader64" | "wine-preloader" | "wine64-preloader")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_game_argv(argv: &[String]) -> bool {
+    let mut args = argv.iter();
+    let Some(mut executable) = args.next() else { return false };
+    // Direct Wine can retain its native loader as argv[0]. Only accept its
+    // immediate executable operand, never an arbitrary later mention of the game.
+    for _ in 0..2 {
+        if !native_wine_loader(executable) { break; }
+        let Some(next) = args.next() else { return false };
+        executable = next;
+    }
+    is_game(executable)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_game_pids(snapshot: &str, argv: impl Fn(u32) -> Vec<String>) -> Vec<u32> {
     snapshot
         .lines()
         .filter_map(|line| {
-            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
-            is_game(command.split_whitespace().next()?)
-                .then(|| pid.parse().ok())
-                .flatten()
+            let (pid, executable) = line.trim().split_once(char::is_whitespace)?;
+            let executable = executable.trim();
+            if !is_game(executable) && !native_wine_loader(executable) { return None; }
+            let pid = pid.parse().ok()?;
+            mac_game_argv(&argv(pid)).then_some(pid)
         })
         .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_mac_argv(bytes: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if argc <= 0 { return None; }
+    let bytes = bytes.get(4..)?;
+    let path_end = bytes.iter().position(|b| *b == 0)?;
+    let mut rest = &bytes[path_end..];
+    let start = rest.iter().position(|b| *b != 0)?;
+    rest = &rest[start..];
+    let mut args = Vec::new();
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_process_argv(pid: u32) -> Vec<String> {
+    unsafe extern "C" {
+        fn sysctl(name: *mut i32, namelen: u32, oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return Vec::new() };
+    let mut max: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    let mut mib = [1, 8]; // CTL_KERN, KERN_ARGMAX
+    if unsafe { sysctl(mib.as_mut_ptr(), 2, (&mut max as *mut i32).cast(),
+        &mut size, std::ptr::null_mut(), 0) } != 0 || max <= 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0u8; max as usize];
+    size = bytes.len();
+    let mut mib = [1, 49, pid]; // CTL_KERN, KERN_PROCARGS2
+    // ps renders argument boundaries as spaces; native argv preserves paths
+    // such as Application Support and excludes environment entries via argc.
+    if unsafe { sysctl(mib.as_mut_ptr(), 3, bytes.as_mut_ptr().cast(),
+        &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return Vec::new();
+    }
+    decode_mac_argv(&bytes[..size]).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -379,14 +442,32 @@ mod tests {
 
     #[test]
     fn mac_processes_match_argv_zero_not_arguments() {
-        let snapshot = "\
-  101 /tmp/winetemp/WizardGraphicalClient.exe -L login.us.wizard101.com 12000\n\
-  102 WizardGraphicalClient.exe -ST -L login.us.wizard101.com 12000\n\
-  103 /usr/bin/grep WizardGraphicalClient.exe\n\
-  104 /usr/bin/python3 script.py WizardGraphicalClient.exe\n\
-  105 /tmp/winetemp/wizardgraphicalclient.EXE\n\
-  106 /Applications/Wizard101.app/wine /game/WizardGraphicalClient.exe\n";
-        assert_eq!(super::mac_game_pids(snapshot), vec![101, 102, 105]);
+        let game = "/Users/gabe/Library/Application Support/Wizard101/Bin/WizardGraphicalClient.exe";
+        let snapshot = format!("101 {game}\n102 /tmp/winetemp/wineloader64\n103 /usr/bin/grep\n104 /usr/bin/python3\n105 /tmp/wine64-preloader\n106 /tmp/wineloader64\n107 /tmp/wineloader64\n");
+        let argv = |pid| {
+            let args = match pid {
+                101 => vec![game, "-L", "host", "12000"],
+                102 => vec!["/tmp/wineloader64", game, "-L", "host", "12000"],
+                105 => vec!["/tmp/wine64-preloader", "/tmp/wineloader64", game],
+                106 => vec!["/tmp/wineloader64", "winewrapper.exe", "--run", game],
+                107 => vec!["/tmp/wineloader64", "notepad.exe", game],
+                _ => panic!("Unrelated processes must not be inspected"),
+            };
+            args.into_iter().map(str::to_owned).collect()
+        };
+        assert_eq!(mac_game_pids(&snapshot, argv), vec![101, 102, 105]);
+    }
+
+    #[test]
+    fn mac_argv_preserves_spaces_and_stops_before_environment() {
+        let mut raw = 3i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/tmp/wineloader64\0\0/loader/wineloader64\0/Library/Application Support/WizardGraphicalClient.exe\0\0SECRET=unused\0");
+        let args = decode_mac_argv(&raw).unwrap();
+        assert_eq!(args, vec!["/loader/wineloader64", "/Library/Application Support/WizardGraphicalClient.exe", ""]);
+        assert!(mac_game_argv(&args));
+        assert!(decode_mac_argv(&raw[..raw.len() - 20]).is_none());
+        assert!(decode_mac_argv(&[]).is_none());
+        assert!(decode_mac_argv(&0i32.to_ne_bytes()).is_none());
     }
 }
 
@@ -496,8 +577,8 @@ pub fn log_launch_diagnostics() {
         .unwrap_or_default();
     for pid in game_pids().into_iter().chain(launches.values().copied()) {
         let launch = process_group_launch(pid, &launches);
-        eprintln!("wizlaunch: PID {pid}, matched launch {launch}, process (pid ppid pgid executable): {}",
-            output("ps", &["-p", &pid.to_string(), "-o", "pid=,ppid=,pgid=,comm="]));
+        eprintln!("wizlaunch: PID {pid}, matched launch {launch}, process (pid ppid pgid command): {}",
+            output("/bin/ps", &["-p", &pid.to_string(), "-o", "pid=,ppid=,pgid=,command="]));
     }
 }
 
