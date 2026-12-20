@@ -99,6 +99,15 @@ fn is_crossover_wrapper(runner: &Path) -> bool {
 #[cfg(any(target_os = "macos", test))]
 fn configure_wine_launch(cmd: &mut Command, bin: &Path) {
     if is_crossover_wrapper(Path::new(cmd.get_program())) {
+        let loader = Path::new(cmd.get_program()).with_file_name("wineloader64");
+        if loader.is_file() {
+            // winewrapper --run creates another Windows process, which can start
+            // a new Unix group. --ux-app keeps CrossOver's bottle setup but execs
+            // the native loader directly, preserving our per-account group.
+            // Command::current_dir supplies Bin; --workdir is a winewrapper flag.
+            cmd.arg("--ux-app").arg(loader);
+            return;
+        }
         // CrossOver manages the Windows working directory separately from the wrapper's.
         cmd.arg("--workdir").arg(bin);
     }
@@ -200,7 +209,7 @@ pub fn launch_game(game_path: &str, login_server: &str, steam: bool) -> Result<u
     {
         use std::os::unix::process::CommandExt;
         configure_wine_launch(&mut cmd, &bin);
-        // CrossOver strips the marker and reparents the game, but retains its group.
+        // The direct native loader inherits this group even if Wine reparents it.
         // Each parallel launch needs a separate group to keep account pairing exact.
         cmd.process_group(0);
     }
@@ -345,6 +354,21 @@ mod tests {
                 "-L".to_string(), "login.us.wizard101.com".to_string(), "12000".to_string(),
             ]);
         }
+        let loader = runner.with_file_name("wineloader64");
+        std::fs::write(&loader, b"\xcf\xfa\xed\xfe").unwrap();
+        let mut direct = Command::new(&runner);
+        direct.args(["--bottle", "wizard101"]);
+        configure_wine_launch(&mut direct, &bin);
+        direct.arg(bin.join(GAME_EXE)).args(["-ST", "-L", "login.us.wizard101.com", "12000"])
+            .current_dir(&bin);
+        let args: Vec<_> = direct.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec![
+            "--bottle".to_string(), "wizard101".to_string(),
+            "--ux-app".to_string(), loader.to_string_lossy().into_owned(),
+            bin.join(GAME_EXE).to_string_lossy().into_owned(),
+            "-ST".to_string(), "-L".to_string(), "login.us.wizard101.com".to_string(), "12000".to_string(),
+        ]);
+        assert_eq!(direct.get_current_dir(), Some(bin.as_path()));
         // A native Wine executable must not receive CrossOver-only options.
         std::fs::write(&runner, b"\xcf\xfa\xed\xfe").unwrap();
         let mut native = Command::new(&runner);
