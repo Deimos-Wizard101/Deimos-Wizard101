@@ -69,7 +69,7 @@ class GUICommandType(Enum):
     ShowUITreePopup = auto()
     ShowEntityListPopup = auto()
 
-    HighlightEntity = auto()    # GUI -> Backend, data = (x, y, z, height)
+    HighlightEntity = auto()    # GUI -> Backend, data = (entity, height)
     HighlightUIWindow = auto()  # GUI -> Backend, data = list[str] (name path)
     ClearHighlight = auto()     # GUI -> Backend, data = None
     UpdateHighlightBox = auto() # Backend -> GUI, data = (window_handle, x1, y1, x2, y2) or None

@@ -92,6 +92,49 @@ class NativeResizeTests(unittest.IsolatedAsyncioTestCase):
         self.forcer.wait_applied.assert_awaited_once()
         self.assertIn(100, self.manager._applied)
 
+    @patch.object(resizing.sys, 'platform', 'linux')
+    async def test_linux_layout_reapplies_sizing_after_each_mode_change(self):
+        for expected in (1, 2, 3):
+            self.assertTrue(await self.apply())
+            self.assertEqual(self.forcer.force.await_count, expected)
+            self.assertEqual(self.forcer.wait_applied.await_count, expected)
+            self.assertEqual(self.forcer.enable_sizing.await_count, expected)
+        self.forcer.release.assert_not_awaited()
+
+    @patch.object(resizing.sys, 'platform', 'linux')
+    async def test_linux_manual_resize_reapplies_sizing_after_each_mode_change(self):
+        await self.apply()
+        for expected, size in enumerate(((1200, 600), (800, 500)), start=2):
+            self.rect = (20, 30, *size)
+            await self.manager._service_client(self.client, 100)
+            await self.manager._service_client(self.client, 100)
+            self.forcer.force.assert_awaited_with(size[0], size[1])
+            self.assertEqual(self.forcer.enable_sizing.await_count, expected)
+        self.assertEqual(self.manager._sizes[100], (800, 500))
+        self.forcer.release.assert_not_awaited()
+
+    @patch.object(resizing.sys, 'platform', 'linux')
+    async def test_linux_enable_sizing_runs_after_wait_applied_before_final_placement(self):
+        events = []
+
+        async def wait():
+            events.append('wait_applied')
+            return True
+
+        async def enable():
+            events.append('enable_sizing')
+
+        async def place(hwnd, target):
+            events.append('place_window')
+            return self.rect
+
+        self.forcer.wait_applied.side_effect = wait
+        self.forcer.enable_sizing.side_effect = enable
+        self.manager._targets[100] = (*self.rect, 640, 1000, True, False)
+        with patch.object(self.manager, '_place_window', side_effect=place):
+            await self.manager._apply_target(self.client, 100)
+        self.assertEqual(events, ['place_window', 'wait_applied', 'enable_sizing', 'place_window'])
+
     async def test_enabled_without_saved_layout_still_arms_resizing(self):
         with patch.object(self.manager, '_resolve_target', return_value=None):
             await self.manager.tick([self.client], True)

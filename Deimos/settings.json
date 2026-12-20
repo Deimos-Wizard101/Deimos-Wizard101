@@ -1,0 +1,72 @@
+{
+  "hotkeys": {
+    "toggle_speed": {
+      "key": "F5",
+      "modifiers": []
+    },
+    "toggle_combat": {
+      "key": "NINE",
+      "modifiers": []
+    },
+    "toggle_dialogue": {
+      "key": "F4",
+      "modifiers": []
+    },
+    "toggle_dialogue_side_quests": {
+      "key": "F4",
+      "modifiers": [
+        "SHIFT"
+      ]
+    },
+    "toggle_sigil": {
+      "key": "F2",
+      "modifiers": []
+    },
+    "toggle_questing": {
+      "key": "F3",
+      "modifiers": []
+    },
+    "toggle_freecam": {
+      "key": "F1",
+      "modifiers": []
+    },
+    "freecam_tp": {
+      "key": "F1",
+      "modifiers": [
+        "SHIFT"
+      ]
+    },
+    "quest_tp": {
+      "key": "F7",
+      "modifiers": []
+    },
+    "mass_tp": {
+      "key": "F6",
+      "modifiers": []
+    },
+    "xyz_sync": {
+      "key": "F8",
+      "modifiers": []
+    },
+    "x_press": {
+      "key": "X",
+      "modifiers": []
+    },
+    "friend_tp": {
+      "key": "EIGHT",
+      "modifiers": []
+    },
+    "kill_tool": {
+      "key": "F9",
+      "modifiers": []
+    },
+    "toggle_auto_pet": null,
+    "toggle_auto_potion": null,
+    "toggle_drops": null
+  },
+  "settings": {
+    "on_top": false,
+    "auto_puzzle": true,
+    "chained_teleport": true
+  }
+}

@@ -468,6 +468,7 @@ def show_entity_list_popup(parent, send_queue, widget_tags, tabs, dev_tab, camer
         for entry in entries:
             item = QListWidgetItem(entry['display'])
             item.setData(Qt.ItemDataRole.UserRole, {
+                'entity': entry.get('entity'),
                 'x': entry['x'], 'y': entry['y'], 'z': entry['z'],
                 'height': entry.get('height', 170.0),
                 'gid': entry.get('gid', 0),
@@ -498,7 +499,7 @@ def show_entity_list_popup(parent, send_queue, widget_tags, tabs, dev_tab, camer
         if item:
             data = item.data(Qt.ItemDataRole.UserRole)
             if data:
-                send_queue.put(GUICommand(GUICommandType.HighlightEntity, (data['x'], data['y'], data['z'], data['height'])))
+                send_queue.put(GUICommand(GUICommandType.HighlightEntity, (data['entity'], data['height'])))
 
     def on_select(item):
         if item:

@@ -1917,13 +1917,15 @@ async def main():
 
         async def _highlight_entity_loop(client, entity_info):
             """Continuously update the highlight overlay at an entity's projected screen position."""
-            ex, ey, ez, entity_height = entity_info
+            entity, entity_height = entity_info
             half_w = entity_height * 0.3  # approximate half-width in world units
             try:
                 while True:
                     try:
                         cam = await get_camera_state(client)
                         if cam is not None:
+                            pos = await entity.location()
+                            ex, ey, ez = pos.x, pos.y, pos.z
                             # Project feet and head to get screen-space bounding rect
                             feet = project_point(cam, ex, ey, ez)
                             head = project_point(cam, ex, ey, ez + entity_height)
@@ -2075,6 +2077,7 @@ async def main():
                             display = f"{entity_name} (dist: {trunc(distance, 1)}) - XYZ({trunc(entity_pos.x, 3)}, {trunc(entity_pos.y, 3)}, {trunc(entity_pos.z, 3)})"
                             entity_data.append(
                                 {
+                                    "entity": entity,
                                     "name": entity_name,
                                     "x": entity_pos.x,
                                     "y": entity_pos.y,

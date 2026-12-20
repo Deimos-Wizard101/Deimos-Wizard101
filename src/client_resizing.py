@@ -1021,6 +1021,11 @@ if sys.platform != "win32":
                 await forcer.release()
                 await forcer.enable_sizing()
                 final_rect = await self._place_window(hwnd, target)
+            elif sys.platform == "linux":
+                # The game's mode apply can drop WS_THICKFRAME; re-enable
+                # resizing once before restoring placement.
+                await forcer.enable_sizing()
+                final_rect = await self._place_window(hwnd, target)
             else:
                 # The game's mode apply can restore its old window geometry.
                 final_rect = await self._place_window(hwnd, target)
