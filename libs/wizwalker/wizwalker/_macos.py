@@ -4,12 +4,9 @@ On macOS the Wizard101 client runs as a Windows PE under Wine/CrossOver (x86-64
 via Rosetta 2) and is reached by pid through the Mach VM backend (see the
 zhol-backed ``pymem`` shim). There is no ``/proc`` and no ``xdotool``.
 
-Process discovery uses ``ps`` and native kernel argument vectors. The memory/hook path is pid-based, so a "window
-handle" is modeled here as the **pid** — which is all the hook/read/RPC path (and
-memory-only features such as freecam) needs. Real window geometry/focus
-(CoreGraphics ``CGWindowList``) and pointer/key input (``CGEvent``) are a later
-sub-stage; until then those helpers are safe no-ops so memory features work and
-input-driven ones degrade gracefully rather than crash.
+Process discovery uses native argument vectors. Window handles are Wine PIDs;
+geometry and input resolve the corresponding native window owner through Quartz.
+Input requires Accessibility permission and reports failures to click callers.
 """
 import os
 import subprocess
@@ -325,32 +322,24 @@ def keysym_for_vk(vk: int):
     return _build_vk_to_mac().get(vk)
 
 
-_post_access_checked = False
+_post_access_requested = False
 
 
 def _ensure_post_access():
-    """Posting synthetic events on macOS needs Accessibility (post-event access).
-    Preflight once and request it (registers the process in the TCC list + prompts);
-    warn clearly if still denied."""
-    global _post_access_checked
-    if _post_access_checked:
+    """Recheck permission so denial/revocation never silently drops clicks."""
+    import Quartz
+    global _post_access_requested
+    if Quartz.CGPreflightPostEventAccess():
         return
-    _post_access_checked = True
-    try:
-        import Quartz
-
-        if not bool(Quartz.CGPreflightPostEventAccess()):
-            Quartz.CGRequestPostEventAccess()
-            if not bool(Quartz.CGPreflightPostEventAccess()):
-                _warn_input_once(
-                    "macOS input sending needs ACCESSIBILITY permission. Enable the "
-                    "launcher in System Settings > Privacy & Security > Accessibility, "
-                    "then relaunch Deimos (re-grant after each launcher rebuild — "
-                    "ad-hoc signing changes the binary identity). Memory features work "
-                    "meanwhile."
-                )
-    except Exception:
-        pass
+    if not _post_access_requested:
+        _post_access_requested = True
+        Quartz.CGRequestPostEventAccess()
+    if not Quartz.CGPreflightPostEventAccess():
+        raise RuntimeError(
+            "macOS input denied: enable Deimos (or your Python launcher) in "
+            "System Settings > Privacy & Security > Accessibility, then relaunch. "
+            "Terminal permission does not grant access to Deimos.app."
+        )
 
 
 # The last game pid any windowed input touched, so the position-only mouse calls
@@ -373,6 +362,8 @@ def _post(event, pid: int = None):
     import Quartz
 
     _ensure_post_access()
+    if event is None:
+        raise RuntimeError("macOS could not create an input event")
     target = pid if pid is not None else _last_input_pid
     if target:
         Quartz.CGEventPostToPid(int(target), event)
@@ -422,7 +413,9 @@ def _ax_set_frontmost(pid: int) -> bool:
         )
 
         app_el = AXUIElementCreateApplication(int(pid))
-        AXUIElementSetAttributeValue(app_el, kAXFrontmostAttribute, True)
+        error = AXUIElementSetAttributeValue(app_el, kAXFrontmostAttribute, True)
+        if error:
+            raise RuntimeError(f"Cannot activate game window (Accessibility error {error})")
         return True
     except Exception as e:
         _warn_input_once(
@@ -440,7 +433,8 @@ def _ensure_game_key(pid: int):
         return
     import time
 
-    _ax_set_frontmost(pid)
+    if not _ax_set_frontmost(pid):
+        raise RuntimeError("Cannot activate game window for macOS input; check Accessibility permission")
     now = time.monotonic()
     last = _ax_last.get(int(pid))
     if last is None or now - last > 1.5:
@@ -556,6 +550,57 @@ def mouse_button(button: int, down: bool):
         _post(ev)
     except Exception as e:
         _warn_input_once(f"macOS mouse_button failed: {e}")
+
+
+def _mouse_target(win: int, x: int, y: int):
+    _ensure_post_access()
+    info = _find_game_window(win)
+    if info is None:
+        raise RuntimeError(f"Cannot identify the macOS game window for PID {win}")
+    bounds = info["kCGWindowBounds"]
+    return int(info["kCGWindowOwnerPID"]), (bounds["X"] + x, bounds["Y"] + y)
+
+
+def _mouse_event(pid, position, event_type, button):
+    import Quartz
+    event = Quartz.CGEventCreateMouseEvent(
+        _source(), event_type, Quartz.CGPointMake(*position), button
+    )
+    if event is not None:
+        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, 1)
+    _post(event, pid)
+
+
+def synthetic_move(win: int, x: int, y: int):
+    """Post window-relative motion to Wine's native window owner."""
+    import Quartz
+    pid, position = _mouse_target(win, x, y)
+    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, Quartz.kCGMouseButtonLeft)
+
+
+def synthetic_click(win: int, x: int, y: int, button: int = 1, hold_ms: int = 40):
+    """Post a complete click, propagating permission and event failures.
+
+    Geometry is resolved per click; targets stay local across concurrent clients.
+    """
+    import Quartz
+    import time
+    buttons = {
+        1: (Quartz.kCGMouseButtonLeft, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp),
+        2: (Quartz.kCGMouseButtonCenter, Quartz.kCGEventOtherMouseDown, Quartz.kCGEventOtherMouseUp),
+        3: (Quartz.kCGMouseButtonRight, Quartz.kCGEventRightMouseDown, Quartz.kCGEventRightMouseUp),
+    }
+    if button not in buttons:
+        raise ValueError(f"Unsupported mouse button: {button}")
+    pid, position = _mouse_target(win, x, y)
+    _ensure_game_key(pid)
+    cg_button, down, up = buttons[button]
+    _mouse_event(pid, position, Quartz.kCGEventMouseMoved, cg_button)
+    _mouse_event(pid, position, down, cg_button)
+    try:
+        time.sleep(max(hold_ms, 1) / 1000)
+    finally:
+        _mouse_event(pid, position, up, cg_button)
 
 
 # ---- install path ----
