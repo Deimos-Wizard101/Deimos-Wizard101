@@ -1267,6 +1267,10 @@ async def try_task_coro(coro: Coroutine, clients: List[Client], deactive_mousele
             else:
                 logger.error(f'Task {task_coro} exceeded max retries ({max_retries}), giving up.')
 
+        except Exception:
+            logger.exception("Background task {} failed", task_coro.__name__)
+            raise
+
 
 def index_with_str(input_str, desired_str: str) -> int:
     for i, s in enumerate(input_str):
