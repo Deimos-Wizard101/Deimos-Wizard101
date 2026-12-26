@@ -28,11 +28,13 @@ class Process:
     def pattern_scan(self, pattern, base, size):
         if self.ambiguous:
             return [0x100, 0x200]
-        return [0x100 if pattern.startswith("41") else 0x200]
+        return [0x100 if pattern.startswith("41") else 0x200 if pattern.startswith("??") else 0x300]
 
     def read_bytes(self, address, size):
         if size == 9:
             return struct.pack("<i", 0x1000) + b"\xe8" + struct.pack("<i", 0x2000)
+        if size == 4:
+            return struct.pack("<i", 0x3000)
         if size == 7:
             return self.instruction
         if size == 8:
@@ -68,9 +70,11 @@ class NativeLoginTests(unittest.TestCase):
         self.process = Process()
         backend = types.SimpleNamespace(Process=types.SimpleNamespace(open=lambda pid: self.process))
         path = pathlib.Path(__file__).parents[1] / "src/login_unix.py"
-        with patch.dict(sys.modules, zhol=backend):
-            self.module = runpy.run_path(str(path))
-            self.login = self.module["login"]
+        for active in (patch.dict(sys.modules, zhol=backend), patch("time.sleep")):
+            active.start()
+            self.addCleanup(active.stop)
+        self.module = runpy.run_path(str(path))
+        self.login = self.module["login"]
 
     def test_dispatch_and_erase_utf8_credentials(self):
         with patch.object(sys, "platform", "linux"):
@@ -91,7 +95,8 @@ class NativeLoginTests(unittest.TestCase):
         def dispatch(process, site, code, timeout):
             events.append("UI dispatch")
             process.rpc_via_hijack(site, code, 7, 0, timeout * 1000)
-        def verify(process, data, timeout):
+        def verify(process, client_global, timeout):
+            self.assertEqual((client_global, timeout), (0x140000300 + 7 + 0x3000, 45))
             events.append("authentication")
             self.assertEqual(process.freed, [])
             self.assertTrue(any(process.memory[0x150000000]))
@@ -115,8 +120,7 @@ class NativeLoginTests(unittest.TestCase):
         process = Mock()
         process.read_bytes.side_effect = [struct.pack("<Q", 0x1000), bytes(8),
                                          struct.pack("<Q", 0x1000), struct.pack("<Q", 123)]
-        with patch('time.sleep'):
-            self.module['_wait_for_login'](process, 0x100, 10)
+        self.module['_wait_for_login'](process, 0x100, 10)
         self.assertEqual(process.read_bytes.call_args.args, (0x1000 + 0x21258, 8))
         process.read_bytes.side_effect = [struct.pack("<Q", 0x1000), bytes(8)]
         with self.assertRaisesRegex(RuntimeError, "did not confirm authentication"):
