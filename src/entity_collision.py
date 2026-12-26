@@ -4,12 +4,14 @@ import os
 import re
 import threading
 from pathlib import Path
+from appdirs import user_cache_dir
 from xml.etree import ElementTree as etree
 
 from loguru import logger
 from shapely.affinity import affine_transform, rotate, scale, translate
 from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.ops import unary_union
+from wizwalker.memory.type_dump import generate_type_dump, type_dump_path
 from wizwalker.utils import get_wiz_install
 
 # katsuba + kinif + wiztype are best-effort: if any is missing we degrade to
@@ -19,16 +21,22 @@ try:
     import wiztype
     from katsuba.op import (
         STATEFUL_FLAGS,
-        LazyList,
-        LazyObject,
         Serializer,
         SerializerOptions,
         TypeList,
     )
     from katsuba.wad import Archive
+    try:
+        from katsuba.op import LazyList, LazyObject
+    except ImportError:
+        # The published 0.7.3 wheels deserialize eagerly as list/Object; newer
+        # builds expose lazy containers with the same indexing interface.
+        from katsuba.op import Object as LazyObject
+        LazyList = list
 
     _PRECISE_AVAILABLE = True
-except Exception:  # pragma: no cover - import-time capability probe
+except Exception as exc:  # pragma: no cover - import-time capability probe
+    _PRECISE_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
     _PRECISE_AVAILABLE = False
 
 # WADs to search for a model whose asset path has no |Source| prefix.
@@ -260,9 +268,8 @@ def _teleporter_model_asset(name: str) -> str | None:
 
 
 def _footprint_cache_path(revision: str) -> Path:
-    """Writable, per-revision footprint cache location (alongside Deimos settings)."""
-    appdata = os.environ.get("APPDATA", "")
-    base = Path(appdata) / "Deimos" if appdata else Path(os.getcwd())
+    """Per-user cache, independent of the read-only application installation."""
+    base = Path(user_cache_dir("Deimos", appauthor=False))
     return base / "footprint_cache" / (revision.replace(".", "_") + ".json")
 
 
@@ -280,11 +287,20 @@ def _client_version(revision: str) -> str:
 
 
 def _typelist_cache_path(key: str) -> Path:
-    """Writable katsuba TypeList location (alongside Deimos settings), keyed by ``key`` (the
-    client version, e.g. ``Wizard_1_610`` — see ``_client_version``)."""
+    """Writable katsuba TypeList location, keyed by ``key`` (the client version, e.g.
+    ``Wizard_1_610`` — see ``_client_version``).
+
+    Shared with wizwalker's offset resolver: one generated dump serves both katsuba's
+    TypeList here and member-name offset lookups there.
+    """
+    return type_dump_path(key)
+
+
+def _legacy_typelist_dir() -> Path:
+    """Pre-move cache location. Still read so an existing install doesn't re-pull."""
     appdata = os.environ.get("APPDATA", "")
     base = Path(appdata) / "Deimos" if appdata else Path(os.getcwd())
-    return base / "types" / (key.replace(".", "_") + ".json")
+    return base / "types"
 
 
 def _typelist_is_loadable(path: Path) -> bool:
@@ -303,23 +319,11 @@ def _dump_type_list(revision: str, path: Path) -> None:
     wiztype can't read the client's type tree — that means the client was patched
     and wiztype's memory signature is stale, which a re-dump cannot fix.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     logger.info(
         f"[entity_collision] pulling a fresh type dump for revision {revision} "
         f"from the running client via wiztype (one-time, ~10-30s)"
     )
-    try:
-        tree = wiztype.get_type_tree()
-    except Exception as e:
-        raise RuntimeError(
-            f"wiztype could not read the client's type tree "
-            f"({type(e).__name__}: {e}); the client was likely patched and wiztype's "
-            f"memory signature is stale — upgrade wiztype "
-            f"(`uv lock --upgrade-package wiztype && uv sync`)"
-        ) from e
-    tmp = path.with_suffix(".tmp")
-    wiztype.JsonTypeDumperV1(tree).dump(tmp, indent=None)
-    tmp.replace(path)
+    generate_type_dump(path)
     logger.info(
         f"[entity_collision] type list cached at {path} "
         f"({path.stat().st_size // (1024 * 1024)} MB)"
@@ -383,6 +387,13 @@ def _has_solid_collision(template) -> bool:
     return _solid_collision_filename(template) is not None
 
 
+def _vector_xyz(value):
+    # Published katsuba wheels use dictionaries; newer builds expose attributes.
+    if isinstance(value, dict):
+        return value['x'], value['y'], value['z']
+    return value.x, value.y, value.z
+
+
 class _Resolver:
     """Process-wide, lazily-initialized model-footprint resolver."""
 
@@ -390,8 +401,8 @@ class _Resolver:
         # Reentrant: zone_static_objects() holds the lock while calling footprint_points().
         self._lock = threading.RLock()
         self._state = None  # None=untried, True=ready, False=unavailable
-        self._serializer = None  # STATEFUL: ObjectData templates + spawnData
-        self._world_serializer = None  # plain flags: gamedata.bin + TemplateManifest
+        self._serializer = None  # STATEFUL: ObjectData templates + spawnData + manifest
+        self._world_serializer = None  # plain flags: gamedata.bin
         self._root = None
         self._gamedata = None
         self._template_paths: dict[str, str] = {}  # entity name -> ObjectData path
@@ -431,7 +442,7 @@ class _Resolver:
     def _do_initialize(self) -> bool:
         try:
             if not _PRECISE_AVAILABLE:
-                raise RuntimeError("katsuba/kinif/wiztype not available")
+                raise RuntimeError(f"dependency import failed: {_PRECISE_IMPORT_ERROR}")
             install = Path(get_wiz_install())
             self._gamedata = install / "Data" / "GameData"
             revision = (install / "Bin" / "revision.dat").read_text().strip()
@@ -465,14 +476,15 @@ class _Resolver:
         build of a version shares one type tree, so any is a valid source. With ``version=None``,
         every cached dump regardless of version (the cross-version resilience fallback). Corrupt or
         half-written files are dropped by the cheap loadable probe."""
-        d = _typelist_cache_path(version or "_").parent
-        try:
-            files = [p for p in d.glob("*.json")
-                     if (version is None
-                         or p.stem == version or p.stem.endswith("_" + version))
-                     and _typelist_is_loadable(p)]
-        except Exception:
-            return []
+        files = []
+        for d in (type_dump_path(version or "_").parent, _legacy_typelist_dir()):
+            try:
+                files += [p for p in d.glob("*.json")
+                          if (version is None
+                              or p.stem == version or p.stem.endswith("_" + version))
+                          and _typelist_is_loadable(p)]
+            except Exception:
+                continue
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files
 
@@ -550,8 +562,8 @@ class _Resolver:
         opts.skip_unknown_types = True
         self._serializer = Serializer(opts, type_list)
 
-        # gamedata.bin and TemplateManifest.xml are serialized without the stateful
-        # property-hash flags the templates use; they need their own serializer.
+        # gamedata.bin has no BINd header. Archive.deserialize permanently enables
+        # stateful flags for BINd files, so never share this with the manifest.
         wopts = SerializerOptions()
         wopts.shallow = False
         wopts.skip_unknown_types = True
@@ -839,7 +851,7 @@ class _Resolver:
         id2name: dict[int, str] = {}
         try:
             manifest = self._root.deserialize(
-                "TemplateManifest.xml", self._world_serializer
+                "TemplateManifest.xml", self._serializer
             )
             for entry in manifest["m_serializedTemplates"]:
                 if entry is None:
@@ -889,8 +901,8 @@ class _Resolver:
                         continue
                     try:
                         tid = inst["m_templateID.m_full"]
-                        loc = inst["m_location"]
-                        ori = inst["m_orientation"]
+                        loc_x, loc_y, loc_z = _vector_xyz(inst["m_location"])
+                        _, _, yaw = _vector_xyz(inst["m_orientation"])
                         obj_scale = inst["m_fScale"] or 1.0
                     except Exception:
                         continue
@@ -906,9 +918,9 @@ class _Resolver:
 
                     # Fold scale -> rotate(yaw) -> translate into ONE affine matrix
                     # [a, b, d, e, xoff, yoff] applied per primitive (1 GEOS call instead of 3).
-                    _c, _s = math.cos(ori.z), math.sin(ori.z)
+                    _c, _s = math.cos(yaw), math.sin(yaw)
                     _mat = (obj_scale * _c, -obj_scale * _s,
-                            obj_scale * _s, obj_scale * _c, loc.x, loc.y)
+                            obj_scale * _s, obj_scale * _c, loc_x, loc_y)
 
                     def _place_local(local_poly, base_z, _m=_mat):
                         p = affine_transform(local_poly, _m)
@@ -931,7 +943,7 @@ class _Resolver:
                                 bx = pm.bounds
                                 if max(bx[2] - bx[0], bx[3] - bx[1]) > _MAX_STATIC_SPAN:
                                     continue
-                            _place_local(local_poly, loc.z + (zmin + zmax) / 2 * obj_scale)
+                            _place_local(local_poly, loc_z + (zmin + zmax) / 2 * obj_scale)
                             placed_any = True
                         if placed_any:
                             precise += 1
@@ -947,22 +959,22 @@ class _Resolver:
                         poly = Polygon(points)
                         if poly.is_valid and not poly.is_empty:
                             poly = scale(poly, xfact=obj_scale, yfact=obj_scale, origin=(0, 0))
-                            poly = rotate(poly, ori.z, origin=(0, 0), use_radians=True)
-                            shape = translate(poly, xoff=loc.x, yoff=loc.y)
+                            poly = rotate(poly, yaw, origin=(0, 0), use_radians=True)
+                            shape = translate(poly, xoff=loc_x, yoff=loc_y)
                     if shape is None:
                         default_r = (
                             _TELEPORT_FALLBACK_RADIUS
                             if _is_teleporter_name(name)
                             else _DEFAULT_STATIC_RADIUS
                         )
-                        shape = Point(loc.x, loc.y).buffer(default_r * obj_scale)
+                        shape = Point(loc_x, loc_y).buffer(default_r * obj_scale)
 
                     if shape is not None and not shape.is_empty:
                         sminx, sminy, smaxx, smaxy = shape.bounds
                         if max(smaxx - sminx, smaxy - sminy) > _MAX_STATIC_SPAN:
                             oversized += 1
                             continue
-                        placed.append((loc.z, shape))
+                        placed.append((loc_z, shape))
 
                 logger.debug(
                     f"[entity_collision] {zone_name}: {len(placed)} static collision shapes "

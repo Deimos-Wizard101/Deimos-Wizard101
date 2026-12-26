@@ -5,6 +5,7 @@ from contextlib import suppress
 from loguru import logger
 
 from wizwalker.memory.memory_object import Primitive, DynamicMemoryObject, PropertyClass
+from wizwalker.memory.type_dump import TypeDumpError
 from .enums import WindowFlags, WindowStyle
 from .spell import DynamicGraphicalSpell
 from .combat_participant import DynamicCombatParticipant
@@ -13,6 +14,7 @@ from wizwalker import AddressOutOfRange, MemoryReadError, Rectangle, utils
 
 # TODO: Window.click
 class Window(PropertyClass):
+    WIZ_TYPE = "Window"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
@@ -45,8 +47,13 @@ class Window(PropertyClass):
         rect = await self.window_rectangle()
 
         parent_rects = []
-        for parent in await self.get_parents():
-            parent_rects.append(await parent.window_rectangle())
+        parent = await self.read_value_from_offset(136, Primitive.int64)
+        while parent:
+            # Read each ancestor's link and rectangle together, freshly on every
+            # click: enchanting recenters the hand and can reparent its windows.
+            layout = await self.read_bytes(parent + 136, 40)
+            parent = struct.unpack_from("<q", layout)[0]
+            parent_rects.append(Rectangle(*struct.unpack_from("<4i", layout, 24)))
 
         ui_scale = await self.hook_handler.client.render_context.ui_scale()
 
@@ -126,7 +133,7 @@ class Window(PropertyClass):
             if type_name != "SpellCheckBox":
                 raise ValueError(f"This object is a {type_name} not a SpellCheckBox.")
 
-        addr = await self.read_value_from_offset(1104, Primitive.int64)
+        addr = await self.read_value_from_offset(1112, Primitive.int64)
 
         if addr == 0:
             return None
@@ -134,7 +141,9 @@ class Window(PropertyClass):
         return DynamicGraphicalSpell(self.hook_handler, addr)
 
     async def maybe_checked(self) -> bool:
-        return await self.read_value_from_offset(1028, Primitive.bool)
+        return await self.read_value_from_offset(
+            await self.dynamic_member_offset("m_bChecked"), Primitive.bool
+        )
 
     # see maybe_graphical_spell
     # note: not defined
@@ -144,7 +153,7 @@ class Window(PropertyClass):
             if type_name != "SpellCheckBox":
                 raise ValueError(f"This object is a {type_name} not a SpellCheckBox")
 
-        return await self.read_value_from_offset(1208, Primitive.bool)
+        return await self.read_value_from_offset(1216, Primitive.bool)
 
     # See maybe_graphical_spell
     async def maybe_combat_participant(self, *, check_type: bool = False) -> Optional[DynamicCombatParticipant]:
@@ -155,7 +164,7 @@ class Window(PropertyClass):
                     f"This object is a {type_name} not a CombatantDataControl."
                 )
 
-        addr = await self.read_value_from_offset(1888, Primitive.int64)
+        addr = await self.read_value_from_offset(1896, Primitive.int64)
 
         if addr == 0:
             return None
@@ -164,15 +173,16 @@ class Window(PropertyClass):
 
     # See maybe_graphical_spell
     async def maybe_text(self, *, check_type: bool = False) -> str:
-        # TODO: see if all types with .text have Control prefix
-        #  and if so check that they have it
-        offset = 736
-
-        if await self.maybe_read_type_name() in ("ControlText", "ControlList"):
-            offset = 712
+        # callers probe arbitrary windows, so a class with neither member is
+        # textless rather than an error
+        try:
+            offset = await self.dynamic_member_offset("m_sText", "m_sLabel")
+        except TypeDumpError:
+            return ""
 
         base_address = await self.read_base_address() + offset
-        string_len = await self.read_typed(base_address + 16, Primitive.int32)
+        header = await self.read_bytes(base_address, 20)
+        string_len = struct.unpack_from("<i", header, 16)[0]
         if string_len == 0:
             return ""
 
@@ -181,7 +191,7 @@ class Window(PropertyClass):
 
         # this is a guess, but it seems like its awlways a pointer regardless of length
 
-        string_address = await self.read_typed(base_address, Primitive.int64)
+        string_address = struct.unpack_from("<q", header)[0]
 
         try:
             return (await self.read_bytes(string_address, string_len)).decode("utf-16")
@@ -191,12 +201,9 @@ class Window(PropertyClass):
 
     async def write_maybe_text(self, text: str):
         """
-        Writing to this when there isn't actually a .text could crash
+        Raises TypeDumpError when this window's class has no text member
         """
-        offset = 736
-
-        if await self.maybe_read_type_name() in ("ControlText", "ControlList"):
-            offset = 712
+        offset = await self.dynamic_member_offset("m_sText", "m_sLabel")
 
         address = await self.read_base_address() + offset
         string_len_addr = address + 16
@@ -233,10 +240,10 @@ class Window(PropertyClass):
         #await self.write_wide_string_to_offset(584, text)
 
     async def name(self) -> str:
-        return await self.read_string_from_offset(80)
+        return await self.read_string_from_offset(self._member_offset("m_sName"))
 
     async def write_name(self, name: str):
-        await self.write_string_to_offset(80, name)
+        await self.write_string_to_offset(self._member_offset("m_sName"), name)
 
     async def children(self) -> List["DynamicWindow"]:
         try:
@@ -264,18 +271,18 @@ class Window(PropertyClass):
         return DynamicWindow(self.hook_handler, addr)
 
     async def style(self) -> WindowStyle:
-        style = await self.read_value_from_offset(152, Primitive.uint32)
+        style = await self.read_value_from_member("m_Style", Primitive.uint32)
         return WindowStyle(style)
 
     async def write_style(self, style: WindowStyle):
-        await self.write_value_to_offset(152, int(style), Primitive.uint32)
+        await self.write_value_to_member("m_Style", int(style), Primitive.uint32)
 
     async def flags(self) -> WindowFlags:
-        flags = await self.read_value_from_offset(156, Primitive.uint32)
+        flags = await self.read_value_from_member("m_Flags", Primitive.uint32)
         return WindowFlags(flags)
 
     async def write_flags(self, flags: WindowFlags):
-        await self.write_value_to_offset(156, int(flags), Primitive.uint32)
+        await self.write_value_to_member("m_Flags", int(flags), Primitive.uint32)
 
     async def window_rectangle(self) -> Rectangle:
         rect = await self.read_vector(160, 4, Primitive.int32)
@@ -285,37 +292,37 @@ class Window(PropertyClass):
         await self.write_vector(160, tuple(window_rectangle), 4, Primitive.int32)
 
     async def target_alpha(self) -> float:
-        return await self.read_value_from_offset(340, Primitive.float32)
+        return await self.read_value_from_member("m_fTargetAlpha", Primitive.float32)
 
     async def write_target_alpha(self, target_alpha: float):
-        await self.write_value_to_offset(340, target_alpha, Primitive.float32)
+        await self.write_value_to_member("m_fTargetAlpha", target_alpha, Primitive.float32)
 
     async def disabled_alpha(self) -> float:
-        return await self.read_value_from_offset(344, Primitive.float32)
+        return await self.read_value_from_member("m_fDisabledAlpha", Primitive.float32)
 
     async def write_disabled_alpha(self, disabled_alpha: float):
-        await self.write_value_to_offset(344, disabled_alpha, Primitive.float32)
+        await self.write_value_to_member("m_fDisabledAlpha", disabled_alpha, Primitive.float32)
 
     async def alpha(self) -> float:
-        return await self.read_value_from_offset(336, Primitive.float32)
+        return await self.read_value_from_member("m_fAlpha", Primitive.float32)
 
     async def write_alpha(self, alpha: float):
-        await self.write_value_to_offset(336, alpha, Primitive.float32)
+        await self.write_value_to_member("m_fAlpha", alpha, Primitive.float32)
 
     # async def window_style(self) -> class SharedPointer<class WindowStyle>:
-    #     return await self.read_value_from_offset(360, "class SharedPointer<class WindowStyle>")
+    #     return await self.read_value_from_member("m_pWindowStyle", "class SharedPointer<class WindowStyle>")
 
     async def help(self) -> str:
-        return await self.read_string_from_offset(376)
+        return await self.read_string_from_offset(self._member_offset("m_sHelp"))
 
     async def write_help(self, _help: str):
-        await self.write_string_to_offset(376, _help)
+        await self.write_string_to_offset(self._member_offset("m_sHelp"), _help)
 
     async def script(self) -> str:
-        return await self.read_string_from_offset(480)
+        return await self.read_string_from_offset(self._member_offset("m_sScript"))
 
     async def write_script(self, script: str):
-        await self.write_string_to_offset(480, script)
+        await self.write_string_to_offset(self._member_offset("m_sScript"), script)
 
     async def offset(self) -> tuple:
         return await self.read_vector(192, 2, Primitive.int32)
@@ -330,13 +337,13 @@ class Window(PropertyClass):
         await self.write_vector(328, scale, 2)
 
     async def tip(self) -> str:
-        return await self.read_string_from_offset(520)
+        return await self.read_string_from_offset(self._member_offset("m_sTip"))
 
     async def write_tip(self, tip: str):
-        await self.write_string_to_offset(520, tip)
+        await self.write_string_to_offset(self._member_offset("m_sTip"), tip)
 
     # async def bubble_list(self) -> class WindowBubble:
-    #     return await self.read_value_from_offset(552, "class WindowBubble")
+    #     return await self.read_value_from_member("m_BubbleList", "class WindowBubble")
 
     async def parent_offset(self) -> tuple:
         return await self.read_vector(176, 4, Primitive.int32)
@@ -345,28 +352,28 @@ class Window(PropertyClass):
         await self.write_vector(176, parent_offset, 4, Primitive.int32)
 
     async def neighbor_left(self) -> str:
-        return await self.read_string_from_offset(200)
+        return await self.read_string_from_offset(self._member_offset("m_NeighborLeft"))
 
     async def write_neighbor_left(self, neighbor_left: str):
-        await self.write_string_to_offset(200, neighbor_left)
+        await self.write_string_to_offset(self._member_offset("m_NeighborLeft"), neighbor_left)
 
     async def neighbor_top(self) -> str:
-        return await self.read_string_from_offset(232)
+        return await self.read_string_from_offset(self._member_offset("m_NeighborTop"))
 
     async def write_neighbor_top(self, neighbor_top: str):
-        await self.write_string_to_offset(232, neighbor_top)
+        await self.write_string_to_offset(self._member_offset("m_NeighborTop"), neighbor_top)
 
     async def neighbor_right(self) -> str:
-        return await self.read_string_from_offset(264)
+        return await self.read_string_from_offset(self._member_offset("m_NeighborRight"))
 
     async def write_neighbor_right(self, neighbor_right: str):
-        await self.write_string_to_offset(264, neighbor_right)
+        await self.write_string_to_offset(self._member_offset("m_NeighborRight"), neighbor_right)
 
     async def neighbor_bottom(self) -> str:
-        return await self.read_string_from_offset(296)
+        return await self.read_string_from_offset(self._member_offset("m_NeighborBottom"))
 
     async def write_neighbor_bottom(self, neighbor_bottom: str):
-        await self.write_string_to_offset(296, neighbor_bottom)
+        await self.write_string_to_offset(self._member_offset("m_NeighborBottom"), neighbor_bottom)
 
     async def is_control_grayed(self) -> bool:
         # Note this is from "class ControlButton", base class is window so it works. Likely should have its own class - Click
@@ -425,8 +432,9 @@ class SpellListControlSpellEntry(DynamicMemoryObject):
 
 
 class GraphicalSpellWindow(Window):
+    WIZ_TYPE = "GraphicalSpellWindow"
     async def graphical_spell(self) -> Optional[DynamicGraphicalSpell]:
-        addr = await self.read_value_from_offset(712, Primitive.uint64)
+        addr = await self.read_value_from_member("m_spell", Primitive.uint64)
 
         if addr == 0:
             return None

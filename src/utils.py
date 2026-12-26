@@ -1267,6 +1267,10 @@ async def try_task_coro(coro: Coroutine, clients: List[Client], deactive_mousele
             else:
                 logger.error(f'Task {task_coro} exceeded max retries ({max_retries}), giving up.')
 
+        except Exception:
+            logger.exception("Background task {} failed", task_coro.__name__)
+            raise
+
 
 def index_with_str(input_str, desired_str: str) -> int:
     for i, s in enumerate(input_str):
@@ -1436,6 +1440,13 @@ def override_wiz_install_using_handle(max_size = 100):
     """
     This function allows you to automatically override your wiz install location, provided that wizard101 is open.
     """
+    import sys, os
+    if sys.platform != "win32":
+        from src.game_install import find_game_install, configure_game_install
+        install_location = find_game_install()
+        if install_location:
+            override_wiz_install_location(str(configure_game_install(install_location)))
+        return
     path = ctypes.create_unicode_buffer(max_size)
     pid = get_pid_from_handle(get_all_wizard_handles()[0])
     handle = kernel32.OpenProcess(0x410, 0, pid) # PROCESS_QUERY_INFORMATION and PROCESS_VM_READ

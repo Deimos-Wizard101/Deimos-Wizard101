@@ -10,7 +10,11 @@ import sys
 import threading
 import time
 import traceback
-import winreg
+if sys.platform == "darwin" and __name__ == "__main__" and not getattr(sys, "_deimos_launcher", False):
+    from src.macos_runtime import launch_signed
+    launch_signed(__file__, sys.argv[1:])
+if sys.platform == "win32":
+    import winreg
 from typing import List
 
 import pyperclip
@@ -24,12 +28,10 @@ from pypresence import AioPresence
 from wizwalker import XYZ, HotkeyListener, Keycode, ModifierKeys, Orient, utils
 from wizwalker.client_handler import Client, ClientHandler
 from wizwalker.extensions.scripting import teleport_to_friend_from_list
+from wizwalker.extensions.wizsprinter.pirate_combat import PirateAutoCombat, playstyle as pirate_playstyle
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat
 from wizwalker.extensions.wizsprinter.wiz_navigator import toZone, toZoneDisplayName
-from wizwalker.memory.memory_objects.camera_controller import (
-    DynamicCameraController,
-    ElasticCameraController,
-)
+from wizwalker.memory.memory_objects.camera_controller import ElasticCameraController
 from wizwalker.memory.memory_objects.window import Window
 from wizwalker.utils import get_all_wizard_handles, get_foreground_window
 
@@ -37,6 +39,12 @@ from src import bot_registry, discsdk, updater, wizpatch_runner
 from src import gui as deimosgui
 from src.auto_pet import nomnom
 from src.client_resizing import ClientResizingManager
+from src.pirate_chests import PirateChestCollector
+from src.pirate_wisps import PirateWispCollector
+from src.pirate_crew import PirateCrew
+from src.pirate_powers import PiratePowers
+from src import game_mode
+from src.pirate_resizing import PirateResizingManager
 from src.command_parser import execute_flythrough, parse_command
 from src.config_combat import (
     StrCombatConfigProvider,
@@ -44,13 +52,31 @@ from src.config_combat import (
     delegate_combat_configs,
 )
 from src.deimoslang import vm
-from src.drop_logger import logging_loop
+from src.drop_logger import logging_loop, pirate_drops, find_new_stuff
 from src.entity_collision import get_world_display_name, get_zone_display_name
 from src.gui import GUIKeys
 from src.gui_inputs import param_input, trunc
 from src.paths import advance_dialog_path, decline_quest_path, play_button_path
 from src.questing import Quester
+from src.pirate_questing import PirateQuester
+from src.pirate_potions import PiratePotionDrinker
+from src.pirate_sigil import PirateSigilFarmer
 from src.settings_manager import DeimosSettings
+from src import app_dirs
+from src.game_install import configure_game_install
+from piratepacer import GAME_ID as PIRATE_GAME_ID, GAME_NAME as PIRATE_GAME_NAME
+from piratepacer.client import PirateClient
+from piratepacer.install import (
+    configure_pirate_install,
+    ensure_freecam_bindings,
+    find_pirate_install,
+)
+from piratepacer.memory import PirateMemoryError
+from piratepacer.instances import get_all_pirate_handles
+from piratepacer.boards import ZoneBoards
+from piratepacer.enemies import EnemyNames
+from piratepacer.zones import ZoneNames
+from src.startup import wait_for_client_or_close
 from src.sigil import Sigil
 from src.sprinty_client import SprintyClient
 
@@ -71,11 +97,21 @@ from src.utils import (  # , assign_pet_level
     to_world,
     try_task_coro,
 )
-from src.world_to_screen import get_camera_state, project_point, world_to_screen
+from src.world_to_screen import (
+    get_camera_state,
+    pirate_camera_state,
+    project_point,
+    world_to_screen,
+)
 
-cMessageBox = ctypes.windll.user32.MessageBoxW
+if sys.platform == "win32":
+    cMessageBox = ctypes.windll.user32.MessageBoxW
+else:
+    def cMessageBox(hwnd, text, caption, flags):
+        logger.error(f"{caption}: {text}")
+        return 0
 
-tool_version: str = "3.14.1"
+tool_version: str = "3.15.0"
 tool_name: str = "Deimos"
 tool_author: str = "Deimos-Wizard101"
 repo_name: str = tool_name + "-Wizard101"
@@ -100,6 +136,16 @@ type_format_dict = {
     "float": "<f",
     "double": "<d",
 }
+
+
+def prepare_pirate_freecam(install):
+    try:
+        if not ensure_freecam_bindings(install):
+            logger.warning(
+                "Pirate101 has no config file yet; freecam controls will work from the next launch."
+            )
+    except (OSError, UnicodeError) as e:
+        logger.warning(f"Could not add the Pirate101 freecam controls: {e}")
 
 
 def remove_if_exists(file_name: str, sleep_after: float = 0.1):
@@ -127,6 +173,7 @@ use_potions = True
 rpc_status = True
 drop_status = True
 anti_afk_status = True
+auto_puzzle_status = False
 gui_on_top = True
 gui_langcode = "en"
 gui_font = "Segoe UI"
@@ -134,6 +181,7 @@ gui_font_size = 9
 use_team_up = False
 buy_potions = True
 client_resizing = True
+chained_teleport = True
 client_to_follow = None
 client_to_boost = None
 questing_friend_tp = False
@@ -156,13 +204,22 @@ theme_dict = settings.get_theme()
 # Override globals from settings.json (authoritative after migration)
 _json_settings = settings.get_settings()
 speed_multiplier = _json_settings.get("speed_multiplier", speed_multiplier)
+combat_speedup = _json_settings.get("combat_speedup", 5.0)
+use_wounded_companions = _json_settings.get("use_wounded_companions", True)
+pick_companions = _json_settings.get("pick_companions", True)
+pick_powers = _json_settings.get("pick_powers", True)
 use_potions = _json_settings.get("use_potions", use_potions)
 rpc_status = _json_settings.get("rich_presence", rpc_status)
 drop_status = _json_settings.get("drop_logging", drop_status)
 anti_afk_status = _json_settings.get("use_anti_afk", anti_afk_status)
+auto_puzzle_status = _json_settings.get("auto_puzzle", auto_puzzle_status)
 buy_potions = _json_settings.get("buy_potions", buy_potions)
 client_resizing = _json_settings.get("client_resizing", client_resizing)
+chained_teleport = _json_settings.get("chained_teleport", chained_teleport)
+# Mirrors wizwalker Client._teleport_distance default; 0 disables hop splitting entirely.
+CHAINED_TELEPORT_DISTANCE = 2000
 client_resizing_manager = ClientResizingManager()
+pirate_resizing_manager = PirateResizingManager()
 
 
 async def _apply_account_window_config(client, handle, nick):
@@ -182,10 +239,11 @@ async def _apply_account_window_config(client, handle, nick):
         x, y, w, h, rw, rh, locked, borderless = cfg
         # Route through the manager so it reuses its single per-client forcer
         # (a second setMode hook would race the resize loop's forcer and fail).
-        await client_resizing_manager.apply_account_window(
-            client, handle, x, y, w, h, rw, rh, locked, borderless)
+        if not await client_resizing_manager.apply_account_window(
+                client, handle, x, y, w, h, rw, rh, locked, borderless):
+            raise RuntimeError("Game window is not available for placement")
         logger.info(
-            f"Applied window config to '{nick}': window {w}x{h}, res {rw}x{rh} @ ({x},{y})"
+            f"Requested window config for '{nick}': window {w}x{h}, res {rw}x{rh} @ ({x},{y})"
             f"{', borderless' if borderless else ''}.")
     except Exception as e:
         logger.opt(exception=e).warning(f"Window config apply failed for '{nick}'")
@@ -214,7 +272,8 @@ check_for_updates = _json_settings.get("check_for_updates", check_for_updates)
 auto_install_updates = _json_settings.get("auto_install_updates", auto_install_updates)
 
 while True:
-    if hasattr(sys, "_MEIPASS"):
+    # An AppImage is read-only and a macOS app is signed, so those keep their bundled copies.
+    if hasattr(sys, "_MEIPASS") and sys.platform == "win32":
         folder_path = os.path.join(
             sys._MEIPASS, "wizwalker/extensions/wizsprinter/traversalData"
         )
@@ -272,6 +331,9 @@ dialogue_task: asyncio.Task = None
 combat_task: asyncio.Task = None
 tp_task: asyncio.Task = None
 speed_task: asyncio.Task = None
+# Hooked Pirate101 clients (shared with main(); tool_finish unhooks them on exit).
+pirate_clients_registry: list = []
+pirate_speeds_registry: dict = {}
 pet_task: asyncio.Task = None
 
 bot_task: asyncio.Task = None
@@ -297,14 +359,29 @@ def generate_timestamp() -> str:
 
 def build_account_list_payload() -> list[dict]:
     """Enrich the saved-account list with per-account validation state for the
-    launcher GUI. Each entry: {'nick', 'error' (None if valid), 'steam'}."""
+    launcher GUI. Each entry: {'nick', 'error' (None if valid), 'steam'}.
+
+    Resilient to a locked/unavailable credential store: on Linux the store
+    passphrase cannot be gathered from a GUI that has no terminal, so
+    list_accounts may raise. Swallowing it keeps the command loop alive (the
+    user can still hook already-running clients); accounts appear once the
+    passphrase is supplied via WIZLAUNCH_STORE_PASSPHRASE."""
     payload = []
-    for nick in wizlaunch.list_accounts():
-        payload.append({
-            "nick": nick,
-            "error": wizlaunch.validate_account(nick),
-            "steam": wizlaunch.get_account_steam(nick),
-        })
+    try:
+        nicks = wizlaunch.list_accounts()
+    except Exception as e:
+        logger.warning(f"Could not read the saved-account list (store locked?): {e}")
+        return payload
+    for nick in nicks:
+        try:
+            entry = {
+                "nick": nick,
+                "error": wizlaunch.validate_account(nick),
+                "steam": wizlaunch.get_account_steam(nick),
+            }
+        except Exception as e:
+            entry = {"nick": nick, "error": str(e), "steam": None}
+        payload.append(entry)
     return payload
 
 
@@ -320,6 +397,19 @@ async def _check_for_updates(manual: bool = False):
     update is found).
     """
     global available_release
+
+    # macOS updates go through Sparkle (native appcast + EdDSA-signed .app
+    # updates), not the Windows GitHub-exe flow below. Sparkle shows its own UI,
+    # so nothing is routed through the GUI queue. A dev run (plain Deimos.py, no
+    # embedded framework) no-ops gracefully.
+    if sys.platform == "darwin":
+        from src import macos_sparkle
+
+        if not macos_sparkle.started():
+            macos_sparkle.start()
+        if manual:
+            macos_sparkle.check_for_updates()
+        return
 
     if not updater.is_frozen():
         logger.debug("Update check skipped — not running as a frozen build.")
@@ -528,7 +618,7 @@ async def navmap_teleport(
     # collision-valid point and walks any remaining gap to a walk-reachable target.
     async def client_navmap_teleport(client: Client, xyz: XYZ = None):
         if not xyz:
-            xyz = await client.quest_position.position()
+            xyz = await client.calescent_tracker_position.position() if await client.is_calescent_tracker_active() else await client.quest_position.position()
         await collision_tp(client, xyz)
 
     if debug:
@@ -589,6 +679,13 @@ async def kill_tool(debug: bool):
 
 
 async def tool_finish():
+    global tool_status
+    tool_status = False
+    if "listener" in globals():
+        try:
+            await listener.stop()
+        except Exception as e:
+            logger.opt(exception=e).debug("hotkey listener shutdown error")
     # Restore the in-process resolution/resize asm hooks BEFORE closing clients.
     # They patch the game's own code and aren't tracked by the client's hook_handler,
     # so client.close() won't undo them — they must be uninstalled while the clients
@@ -598,8 +695,30 @@ async def tool_finish():
         await client_resizing_manager.shutdown()
     except Exception as e:
         logger.opt(exception=e).debug("client_resizing shutdown error")
+    try:
+        await pirate_resizing_manager.shutdown()
+    except Exception as e:
+        logger.opt(exception=e).debug("Pirate101 client_resizing shutdown error")
 
-    if not walker or len(walker.clients) == 0:
+    # Pirate101 clients: restore speed and remove the code-cave hooks while the
+    # process is alive; a stale jump left behind breaks re-hooking next session.
+    for pc in list(pirate_clients_registry):
+        try:
+            if pc.is_running() and pc.hooked:
+                original = pirate_speeds_registry.get(pc.process_id)
+                if original is not None:
+                    await pc.write_speed_multiplier(original)
+                if await pc.is_freecam():
+                    await pc.toggle_freecam()
+        except Exception as e:
+            logger.opt(exception=e).debug(f"Pirate101 client restore error ({pc.title})")
+        try:
+            await pc.close()
+        except Exception as e:
+            logger.opt(exception=e).debug(f"Pirate101 client shutdown error ({pc.title})")
+    pirate_clients_registry.clear()
+
+    if "walker" not in globals() or not walker.clients:
         return
 
     alive_clients = [p for p in walker.clients if p.is_running()]
@@ -627,7 +746,6 @@ async def tool_finish():
             await p.body.write_scale(1.0)
         except Exception:
             pass
-    await listener.clear()
     for p in walker.clients:
         try:
             await asyncio.wait_for(p.close(), timeout=10.0)
@@ -637,11 +755,8 @@ async def tool_finish():
             pass
     # await walker.close()
     await asyncio.sleep(0)
-    global tool_status
-    tool_status = False
 
 
-@logger.catch()
 async def main():
     global tool_status
     global original_client_locations
@@ -652,10 +767,200 @@ async def main():
     listener = HotkeyListener()
     foreground_client: Client = None
     background_clients = []
+    foreground_pirate = None
+    selected_game = game_mode.valid(settings.get_setting("game"))
+    unavailable_actions = set()  # what the GUI hides in the selected game
+    pirate_tasks: dict[str, asyncio.Task] = {}
+    pirate_opening_chests = set()  # clients that should stay where they are
+    pirate_getting_wisps = set()
+    pirate_off_wheel = set()  # clients clearing the tokens on their ship
+    pirate_drops_disabled = False
+    pirate_side_quests = False
     await asyncio.sleep(0)
     listener.start()
+    if sys.platform == "linux" and not getattr(listener, "_devices", True):
+        logger.warning(
+            "Hotkeys are off: Deimos cannot read the keyboard. Add your user to the "
+            "'input' group and log in again. The GUI buttons still work."
+        )
+
+    def get_foreground_pirate_client():
+        if not pirate_clients:
+            return None
+        fg = get_foreground_window()
+        for c in pirate_clients:
+            if c.window_handle == fg and c.hooked:
+                return c
+        return None
+
+    def pirate_mode() -> bool:
+        return selected_game == game_mode.PIRATE
+
+    def selected_clients() -> list:
+        """The hooked clients of the game Deimos is set to."""
+        if pirate_mode():
+            return [c for c in pirate_clients if c.hooked]
+        return walker.clients
+
+    def pirate_target():
+        """The Pirate101 client an action applies to: the focused one, else the last
+        focused, else the first hooked. None while Deimos is set to Wizard101."""
+        if not pirate_mode():
+            return None
+        pc = get_foreground_pirate_client()
+        if pc is not None:
+            return pc
+        if foreground_pirate in pirate_clients and foreground_pirate.hooked:
+            return foreground_pirate
+        return next((c for c in pirate_clients if c.hooked), None)
+
+    def target_client():
+        """The client a single-client action of the GUI applies to, in either game."""
+        return pirate_target() if pirate_mode() else foreground_client
+
+    async def selected_camera(client):
+        if isinstance(client, PirateClient):
+            return await client.selected_camera()
+        return await client.game_client.selected_camera_controller()
+
+    async def elastic_camera(client):
+        if isinstance(client, PirateClient):
+            return await client.elastic_camera()
+        return await client.game_client.elastic_camera_controller()
+
+    async def in_freecam(client) -> bool:
+        if isinstance(client, PirateClient):
+            return await client.is_freecam()
+        return freecam_status
+
+    async def find_target_entity(client, wanted):
+        """The entity the GUI names: {"gid": ..., "name": ...}, or just a name."""
+        if not isinstance(wanted, dict):
+            wanted = {"name": str(wanted)}
+        gid_str, name_str = wanted.get("gid", ""), wanted.get("name", "")
+        gid = None
+        if gid_str:
+            try:
+                gid = int(gid_str)
+            except ValueError:
+                logger.error(f"Invalid GID: {gid_str}")
+        if isinstance(client, PirateClient):
+            found = await client.find_entity(gid=gid) if gid is not None else None
+            if found is None and name_str:
+                found = await client.find_entity(name_str)
+            return found
+        sprinter = SprintyClient(client)
+        if gid is not None:
+            for entity in await sprinter.get_base_entity_list():
+                if await entity.global_id_full() == gid:
+                    return entity
+        if name_str:
+            entities = await sprinter.get_base_entities_with_vague_name(name_str)
+            if entities:
+                return await sprinter.find_closest_of_entities(entities)
+        return None
+
+    def set_pirate_status(tag: str, enabled: bool):
+        gui_send_queue.put(
+            deimosgui.GUICommand(
+                deimosgui.GUICommandType.UpdateWindow,
+                (f"{tag}Status", bool_to_string(enabled), game_mode.PIRATE),
+            )
+        )
+
+    async def toggle_pirate_task(name: str, tag: str, loop, what: str) -> bool:
+        """Start or stop one of the loops that serve every Pirate101 client."""
+        task = pirate_tasks.pop(name, None)
+        if task is None:
+            pirate_tasks[name] = asyncio.create_task(try_task_coro(loop, []))
+        else:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        logger.debug(f"{'Enabling' if task is None else 'Disabling'} Pirate101 {what}.")
+        set_pirate_status(tag, task is None)
+        return task is None
+
+    async def pirate_xyz_sync(leader):
+        try:
+            pos = await leader.body_position()
+        except Exception as e:
+            logger.error(f"Pirate101 XYZ sync: cannot read '{leader.title}' position: {e}")
+            return
+        for c in pirate_clients:
+            if c is leader or not c.hooked:
+                continue
+            try:
+                await c.teleport(pos)
+                logger.debug(f"Pirate101 XYZ sync: moved '{c.title}' to {pos}")
+            except Exception as e:
+                logger.error(f"Pirate101 XYZ sync failed for '{c.title}': {e}")
+
+    async def pirate_quest_teleport(leader, mass: bool):
+        targets = [leader]
+        if mass:
+            targets += [c for c in pirate_clients if c is not leader and c.hooked]
+        for c in targets:
+            try:
+                pos = await c.quest_teleport()
+                logger.debug(f"Pirate101 quest teleport: '{c.title}' -> {pos}")
+            except Exception as e:
+                logger.error(f"Pirate101 quest teleport failed for '{c.title}': {e}")
+
+    async def pirate_speed_switching():
+        # MovementBehavior is recreated on zone changes; keep re-applying.
+        while True:
+            for c in list(pirate_clients):
+                if not c.hooked:
+                    continue
+                try:
+                    if abs(await c.speed_multiplier() - float(speed_multiplier)) > 1e-3:
+                        await c.write_speed_multiplier(float(speed_multiplier))
+                except Exception:
+                    pass
+            await asyncio.sleep(0.3)
+
+    async def _restore_pirate_speeds():
+        for c in list(pirate_clients):
+            if not c.hooked:
+                continue
+            try:
+                await c.write_speed_multiplier(pirate_speeds.get(c.process_id, 1.0))
+            except Exception:
+                pass
+
+    async def pirate_combat_speedup():
+        failing = set()
+        while True:
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    await pc.apply_pace(float(combat_speedup))
+                    failing.discard(pc)
+                except Exception as e:
+                    # Reads fail for a moment while a fight or zone is torn down.
+                    if pc not in failing and pc.is_running():
+                        logger.debug(f"Pirate101 speedup failed for '{pc.title}': {e}")
+                    failing.add(pc)
+            await asyncio.sleep(0.1)
+
+    async def toggle_combat_speedup_hotkey():
+        if await toggle_pirate_task("speedup", "Speedup", pirate_combat_speedup, "combat/ship speedup"):
+            return
+        for pc in [c for c in pirate_clients if c.hooked]:
+            try:
+                await pc.restore_pace()
+            except Exception as e:
+                logger.debug(f"Pirate101 speed not restored for '{pc.title}': {e}")
 
     async def x_press_hotkey():
+        if pirate_mode():
+            logger.debug("X Press hotkey pressed, pressing X on every Pirate101 client.")
+            async def press(c):
+                await (c.interact() if await c.can_interact() else c.tap_key("X"))
+
+            for error in await asyncio.gather(*map(press, selected_clients()), return_exceptions=True):
+                if error is not None:
+                    logger.error(f"Pirate101 X Press failed: {error}")
+            return
         await mass_key_press(
             foreground_client,
             background_clients,
@@ -666,17 +971,29 @@ async def main():
         )
 
     async def xyz_sync_hotkey():
+        pc = pirate_target()
+        if pc is not None:
+            await pirate_xyz_sync(pc)
+            return
         await xyz_sync(
             foreground_client, background_clients, turn_after=True, debug=True
         )
 
     async def navmap_teleport_hotkey():
+        pc = pirate_target()
+        if pc is not None:
+            await pirate_quest_teleport(pc, mass=False)
+            return
         if not freecam_status:
             await navmap_teleport(
                 foreground_client, background_clients, mass_teleport=False, debug=True
             )
 
     async def mass_navmap_teleport_hotkey():
+        pc = pirate_target()
+        if pc is not None:
+            await pirate_quest_teleport(pc, mass=True)
+            return
         if not freecam_status:
             await navmap_teleport(
                 foreground_client, background_clients, mass_teleport=True, debug=True
@@ -686,6 +1003,10 @@ async def main():
         global speed_task
         global gui_send_queue
 
+        if pirate_mode():
+            if not await toggle_pirate_task("speed", "Speedhack", pirate_speed_switching, "speed multiplier"):
+                await _restore_pirate_speeds()
+            return
         if not freecam_status:
             if speed_task is not None and not speed_task.cancelled():
                 speed_task.cancel()
@@ -739,6 +1060,9 @@ async def main():
         global combat_task
         global gui_send_queue
 
+        if pirate_mode():
+            await toggle_pirate_task("combat", "Combat", pirate_combat, "auto combat")
+            return
         for client in walker.clients:
             client.combat_status ^= True
 
@@ -773,6 +1097,9 @@ async def main():
         global gui_send_queue
         global side_quest_status
 
+        if pirate_mode():
+            await toggle_pirate_task("dialogue", "Dialogue", pirate_dialogue, "auto dialogue")
+            return
         if not freecam_status:
             if dialogue_task is not None and not dialogue_task.cancelled():
                 side_quest_status = False
@@ -804,6 +1131,12 @@ async def main():
 
     async def toggle_dialogue_side_quests_hotkey():
         global side_quest_status
+        nonlocal pirate_side_quests
+        if pirate_mode():
+            pirate_side_quests ^= True
+            logger.debug(f"Pirate101 side quest acceptance {bool_to_string(pirate_side_quests)}.")
+            set_pirate_status("SideQuestAccept", pirate_side_quests)
+            return
         side_quest_status ^= True
         status_str = "Enabled" if side_quest_status else "Disabled"
         logger.debug(f"Side quests hotkey pressed, side quest acceptance {status_str}.")
@@ -819,6 +1152,14 @@ async def main():
         global questing_status
         global questing_task
         global gui_send_queue
+
+        if pirate_mode():
+            if "questing" in pirate_tasks:
+                await toggle_pirate_task("questing", "Questing", pirate_questing, "auto questing")
+            enabled = await toggle_pirate_task("sigil", "Sigil", pirate_sigil, "auto sigil")
+            if enabled and "combat" not in pirate_tasks:
+                logger.info("Auto Combat is off, so auto sigil will wait for you in every fight.")
+            return
 
         if not freecam_status:
             for p in walker.clients:
@@ -866,6 +1207,20 @@ async def main():
 
     async def toggle_freecam_hotkey(debug: bool = True):
         global freecam_status
+        pc = pirate_target()
+        if pc is not None:
+            if not await pc.in_world():
+                logger.info("Freecam is only available once the Pirate101 character is in the world.")
+                return
+            await pc.toggle_freecam()
+            enabled = await pc.is_freecam()
+            if debug:
+                logger.debug(
+                    f"Freecam hotkey pressed, "
+                    f"{'enabling' if enabled else 'disabling'} Pirate101 freecam."
+                )
+            set_pirate_status("Freecam", enabled)
+            return
         if foreground_client:
             if await is_free(foreground_client):
                 if await foreground_client.game_client.is_freecam():
@@ -884,9 +1239,9 @@ async def main():
                     if debug:
                         logger.debug("Freecam hotkey pressed, enabling freecam.")
 
-                    freecam_status = True
                     await sync_camera(foreground_client)
                     await foreground_client.camera_freecam()
+                    freecam_status = True
                     gui_send_queue.put(
                         deimosgui.GUICommand(
                             deimosgui.GUICommandType.UpdateWindow,
@@ -894,7 +1249,31 @@ async def main():
                         )
                     )
 
+    async def enter_freecam(client):
+        if isinstance(client, PirateClient):
+            if not await client.is_freecam():
+                await client.toggle_freecam()
+        elif not await client.game_client.is_freecam():
+            await client.camera_freecam()
+
+    async def leave_freecam(client):
+        if isinstance(client, PirateClient):
+            if await client.is_freecam():
+                await client.toggle_freecam()
+        else:
+            await client.camera_elastic()
+
     async def tp_to_freecam_hotkey():
+        pc = pirate_target()
+        if pc is not None:
+            if not await pc.in_world() or not await pc.is_freecam():
+                logger.info("Freecam TP: turn on freecam in the Pirate101 client first.")
+                return
+            logger.debug(f"Teleporting Pirate101 client {pc.title} to its freecam position.")
+            camera_pos = await pc.camera_position()
+            await toggle_freecam_hotkey(False)
+            await pc.teleport(camera_pos)
+            return
         if foreground_client:
             logger.debug(
                 "Freecam TP hotkey pressed, teleporting foreground client to freecam position."
@@ -914,6 +1293,15 @@ async def main():
         global sigil_status
         global gui_send_queue
 
+        if pirate_mode():
+            if "sigil" in pirate_tasks:
+                await toggle_pirate_task("sigil", "Sigil", pirate_sigil, "auto sigil")
+            enabled = await toggle_pirate_task("questing", "Questing", pirate_questing, "auto questing")
+            if enabled and "combat" not in pirate_tasks:
+                logger.info("Auto combat is off, so auto questing will wait for you to finish each fight.")
+            if enabled and "chests" not in pirate_tasks:
+                logger.info("Auto Chest is off, so auto questing will leave the chests from fights behind.")
+            return
         if not freecam_status:
             questing_status ^= True
             for p in walker.clients:
@@ -994,6 +1382,10 @@ async def main():
     async def toggle_auto_potion_hotkey():
         global auto_potion_status
 
+        if pirate_mode():
+            await toggle_pirate_task("potions", "Auto Potion", pirate_auto_potion, "auto potion")
+            return
+
         if not freecam_status:
             auto_potion_status ^= True
 
@@ -1017,7 +1409,18 @@ async def main():
     async def toggle_drops_hotkey():
         global drops_disabled_status
         global gui_send_queue
+        nonlocal pirate_drops_disabled
 
+        if pirate_mode():
+            pirate_drops_disabled ^= True
+            logger.debug(f"{'Disabling' if pirate_drops_disabled else 'Enabling'} Pirate101 drops.")
+            for client in selected_clients():
+                try:
+                    await (client.disable_drops() if pirate_drops_disabled else client.enable_drops())
+                except Exception as e:
+                    logger.debug(f"Failed to change drops for '{client.title}': {e}")
+            set_pirate_status("No Drops", pirate_drops_disabled)
+            return
         if not freecam_status:
             drops_disabled_status ^= True
 
@@ -1076,6 +1479,8 @@ async def main():
                     continue
                 if action_id == "kill_tool":
                     continue  # kill_tool registered separately, always bound
+                if action_id in unavailable_actions:
+                    continue
                 if exclude_freecam and action_id in _FREECAM_ACTIONS:
                     continue
                 mods = ModifierKeys.NOREPEAT
@@ -1134,8 +1539,11 @@ async def main():
         # enable hotkeys if a client is selected, disable if none are
         while True:
             await asyncio.sleep(0.1)
-            foreground_client_list = [c for c in walker.clients if c.is_foreground]
-            if foreground_client_list:
+            if pirate_mode():
+                focused = get_foreground_pirate_client() is not None
+            else:
+                focused = any(c.is_foreground for c in walker.clients)
+            if focused:
                 await enable_hotkeys(debug=True)
             else:
                 await disable_hotkeys(debug=True)
@@ -1144,9 +1552,15 @@ async def main():
         # assigns the foreground client and a list of background clients
         nonlocal foreground_client
         nonlocal background_clients
+        nonlocal foreground_pirate
         while True:
             foreground_client = get_foreground_client()
             background_clients = get_background_clients()
+            pc = get_foreground_pirate_client()
+            if pc is not None:
+                foreground_pirate = pc
+            elif foreground_pirate not in pirate_clients:
+                foreground_pirate = None
             await asyncio.sleep(0.1)
 
     async def speed_switching():
@@ -1202,6 +1616,105 @@ async def main():
 
         await asyncio.gather(*[async_combat(p) for p in walker.clients])
 
+    async def pirate_combat():
+        players = {}
+        crews = {}
+        powers = {}
+        failures = {}
+        failing = set()
+        enemies = EnemyNames(find_pirate_install(settings.get_setting("pirate_game_path")))
+        boards = ZoneBoards(enemies.install)
+        try:
+            await asyncio.to_thread(enemies.load)
+        except Exception as e:
+            logger.error(f"Could not read Pirate101's enemies, so companions will not be picked for each fight: {e}")
+        while True:
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    crew = crews.setdefault(pc, PirateCrew(pc, enemies, boards))
+                    if await crew.tick(use_wounded_companions, pick_companions):
+                        failures[pc] = 0
+                    if pick_powers:
+                        await powers.setdefault(pc, PiratePowers(pc, crew)).tick()
+                except Exception as e:
+                    # Reads fail for a moment on every zone change.
+                    failures[pc] = failures.get(pc, 0) + 1
+                    if failures[pc] == 3 and pc.is_running():
+                        logger.error(f"Pirate101 companions and powers could not be readied for '{pc.title}': {e}")
+                try:
+                    if pc not in players:
+                        players[pc] = PirateAutoCombat(pc)
+                    await players[pc].tick()
+                    failing.discard(pc)
+                except Exception as e:
+                    if pc not in failing and pc.is_running():
+                        logger.error(f"Pirate101 auto combat failed for '{pc.title}': {e}")
+                    failing.add(pc)
+            await asyncio.sleep(0.5)
+
+    async def pirate_auto_chest():
+        collectors = {}
+        failures = {}
+        try:
+            while True:
+                for pc in [c for c in pirate_clients if c.hooked]:
+                    collector = collectors.setdefault(pc, PirateChestCollector(pc))
+                    try:
+                        await collector.tick()
+                        failures[pc] = 0
+                    except Exception as e:
+                        # Reads fail for a moment on every zone change.
+                        failures[pc] = failures.get(pc, 0) + 1
+                        if failures[pc] == 6 and pc.is_running():
+                            logger.error(f"Pirate101 auto chest failed for '{pc.title}': {e}")
+                    (pirate_opening_chests.add if collector.busy else pirate_opening_chests.discard)(pc)
+                await asyncio.sleep(0.1 if any(c.opening for pc, c in collectors.items() if pc.hooked) else 0.5)
+        finally:
+            pirate_opening_chests.clear()
+
+    async def pirate_auto_potion():
+        drinkers = {}
+        failures = {}
+        while True:
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    await drinkers.setdefault(pc, PiratePotionDrinker(pc)).tick()
+                    failures[pc] = 0
+                except Exception as e:
+                    # Reads fail for a moment on every zone change.
+                    failures[pc] = failures.get(pc, 0) + 1
+                    if failures[pc] == 6 and pc.is_running():
+                        logger.error(f"Pirate101 auto potion failed for '{pc.title}': {e}")
+            await asyncio.sleep(0.5)
+
+    async def pirate_auto_wisps():
+        enemies = EnemyNames(find_pirate_install(settings.get_setting("pirate_game_path")))
+        try:
+            await asyncio.to_thread(enemies.load)
+        except Exception as e:
+            logger.error(f"Could not read Pirate101's enemies, so auto wisps cannot keep clear of them and stays off: {e}")
+            return
+        collectors = {}
+        failures = {}
+        try:
+            while True:
+                for pc in [c for c in pirate_clients if c.hooked and c not in pirate_opening_chests | pirate_off_wheel]:
+                    collector = collectors.setdefault(pc, PirateWispCollector(pc, enemies))
+                    try:
+                        await collector.tick()
+                        failures[pc] = 0
+                    except Exception as e:
+                        # Reads fail for a moment on every zone change.
+                        failures[pc] = failures.get(pc, 0) + 1
+                        if failures[pc] == 6:
+                            collector.busy = False
+                            if pc.is_running():
+                                logger.error(f"Pirate101 auto wisps failed for '{pc.title}': {e}")
+                    (pirate_getting_wisps.add if collector.busy else pirate_getting_wisps.discard)(pc)
+                await asyncio.sleep(0.5)
+        finally:
+            pirate_getting_wisps.clear()
+
     async def dialogue_loop():
         # auto advances dialogue for every client, individually and concurrently
         async def async_dialogue(client: Client):
@@ -1220,6 +1733,98 @@ async def main():
                 await asyncio.sleep(0.1)
 
         await asyncio.gather(*[async_dialogue(p) for p in walker.clients])
+
+    async def advance_pirate_dialogue(pc) -> bool:
+        """Press on in an open conversation, or dismiss a warning or the page about
+        something the player just got. False when there is none of them."""
+        if await pc.dismiss_warning():
+            carried, limit = await pc.backpack()
+            if carried >= limit:
+                logger.error(f"Client {pc.title} - The backpack is full ({carried}/{limit}). New items go to the bank, "
+                             "and are destroyed once that is full too. Sell or trash some.")
+            else:
+                logger.debug(f"Client {pc.title} - Pressed OK on a message.")
+            return True
+        notice = await pc.current_notice()
+        if notice is not None:
+            logger.debug(f"Client {pc.title} - Closing the {notice} page.")
+            await pc.close_notice(notice)
+            return True
+        dialogue = await pc.current_dialogue()
+        if dialogue is None:
+            return False
+        # Accepting a confirmation spends the player's gold.
+        if not dialogue.is_confirmation:
+            if dialogue.can_decline and not pirate_side_quests:
+                await pc.decline_dialogue(dialogue)
+            elif dialogue.can_advance:
+                await pc.advance_dialogue(dialogue)
+        return True
+
+    async def run_pirate_quester(what: str, make):
+        """Tick what ``make(client, enemy_names)`` returns for every client."""
+        enemy_names = EnemyNames(find_pirate_install(settings.get_setting("pirate_game_path")))
+        try:
+            await asyncio.to_thread(enemy_names.load)
+        except Exception as e:
+            logger.error(f"Could not read Pirate101's enemy names, so {what} will not go after enemies: {e}")
+
+        async def quest(pc):
+            quester = make(pc, enemy_names)
+            tokens = getattr(quester, "quester", quester).tokens
+            failures = 0
+            while pc.hooked:
+                try:
+                    if pc not in pirate_opening_chests and pc not in pirate_getting_wisps:
+                        await quester.tick()
+                        (pirate_off_wheel.add if tokens.busy else pirate_off_wheel.discard)(pc)
+                    failures = 0
+                except Exception as e:
+                    # Reads fail for a moment on every zone change.
+                    failures += 1
+                    if failures == 6 and pc.is_running():
+                        logger.error(f"Pirate101 {what} failed for '{pc.title}': {e}")
+                await asyncio.sleep(0.5)
+
+        running = {}
+        try:
+            while True:
+                for pc in [c for c in pirate_clients if c.hooked]:
+                    if pc not in running or running[pc].done():
+                        running[pc] = asyncio.create_task(quest(pc))
+                await asyncio.sleep(0.5)
+        finally:
+            for task in running.values():
+                task.cancel()
+            pirate_off_wheel.clear()
+
+    async def pirate_questing():
+        await run_pirate_quester(
+            "auto questing", lambda pc, enemies: PirateQuester(pc, advance_pirate_dialogue, enemies))
+
+    async def pirate_sigil():
+        def make(pc, enemies):
+            drinker = PiratePotionDrinker(pc)
+
+            async def drink():
+                # Auto Potion does it on its own.
+                return use_potions and "potions" not in pirate_tasks and await drinker.tick()
+            return PirateSigilFarmer(pc, PirateQuester(pc, advance_pirate_dialogue, enemies), enemies, drink)
+
+        await run_pirate_quester("auto sigil", make)
+
+    async def pirate_dialogue():
+        failing = set()
+        while True:
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    await advance_pirate_dialogue(pc)
+                    failing.discard(pc)
+                except Exception as e:
+                    if pc not in failing and pc.is_running():
+                        logger.error(f"Pirate101 auto dialogue failed for '{pc.title}': {e}")
+                    failing.add(pc)
+            await asyncio.sleep(0.1)
 
     # logger.catch()
     async def questing_loop():
@@ -1626,7 +2231,44 @@ async def main():
                         await asyncio.sleep(0.1)
                         await client.send_key(key=Keycode.D)
 
-        await asyncio.gather(*[async_anti_afk(p) for p in walker.clients])
+        await asyncio.gather(
+            pirate_anti_afk(), *[async_anti_afk(p) for p in walker.clients]
+        )
+
+    async def pirate_anti_afk():
+        idle = {}
+        failing = set()
+        while True:
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    if not await pc.in_world():
+                        idle.pop(pc, None)
+                        continue
+                    position = await pc.body_position()
+                    last, since = idle.get(pc, (None, 0))
+                    if last is None or position.distance(last) >= 5.0:
+                        idle[pc] = (position, time.monotonic())
+                    elif (
+                        # The client reports activity at most every 10 minutes, so an
+                        # interval that divides that keeps its reports close together.
+                        time.monotonic() - since >= 300
+                        and not await pc.in_combat()
+                        and not await pc.is_freecam()
+                    ):
+                        logger.debug(
+                            f"Client {pc.title} - AFK client detected, moving slightly."
+                        )
+                        idle[pc] = (position, time.monotonic())
+                        # Key presses do not always reach a window in the background.
+                        await pc.teleport(XYZ(position.x + 10, position.y, position.z))
+                        await asyncio.sleep(0.5)
+                        await pc.teleport(position)
+                    failing.discard(pc)
+                except Exception as e:
+                    if pc not in failing and pc.is_running():
+                        logger.error(f"Pirate101 anti AFK failed for '{pc.title}': {e}")
+                    failing.add(pc)
+            await asyncio.sleep(5)
 
     # Track which window handles were launched by us, mapped to account nickname
     launched_account_map: dict[int, str] = {}
@@ -1647,6 +2289,43 @@ async def main():
     # client-manager placeholder rows shown before a window handle exists. Owned by the
     # main loop; auto-cleared once the account's client hooks (its walker.Client appears).
     launching_status: dict[str, str] = {}
+    launching_games: dict[str, str] = {}  # nickname -> the game it is launching
+
+    # Pirate101 clients live beside wizwalker's `walker.clients`, never inside it:
+    # every always-on loop and toggle iterates walker.clients with Wizard101
+    # assumptions, so the Pirate set only feeds the game-agnostic paths
+    # (client manager, speed, XYZ sync, quest teleport).
+    pirate_clients: list = pirate_clients_registry
+    pirate_managed_handles: list = []
+    pirate_speeds: dict[int, float] = pirate_speeds_registry
+
+    def _pirate_handle_set() -> set:
+        try:
+            return set(get_all_pirate_handles())
+        except Exception as e:
+            logger.debug(f"Pirate101 handle scan failed: {e}")
+            return set()
+
+    def _next_client_title(clients) -> str:
+        """The first free pX; each game counts its own clients."""
+        existing = set()
+        for c in clients:
+            if c.title.startswith("p") and c.title[1:].isdigit():
+                existing.add(int(c.title[1:]))
+        num = 1
+        while num in existing:
+            num += 1
+        return f"p{num}"
+
+    def _drop_pirate_client(pc, release: bool = False):
+        if pc.window_handle in pirate_managed_handles:
+            pirate_managed_handles.remove(pc.window_handle)
+        if pc in pirate_clients:
+            pirate_clients.remove(pc)
+        pirate_speeds.pop(pc.process_id, None)
+        _hooking_in_progress.discard(pc.window_handle)
+        if release:
+            released_handles.add(pc.window_handle)
 
     def _mask_uid(uid) -> str:
         s = str(uid)
@@ -1657,19 +2336,30 @@ async def main():
         try:
             pid = utils.get_pid_from_handle(handle)
             if pid:
-                PROCESS_TERMINATE = 0x0001
-                h_proc = ctypes.windll.kernel32.OpenProcess(
-                    PROCESS_TERMINATE, False, pid
-                )
-                if h_proc:
-                    ctypes.windll.kernel32.TerminateProcess(h_proc, 1)
-                    ctypes.windll.kernel32.CloseHandle(h_proc)
+                if sys.platform == "win32":
+                    PROCESS_TERMINATE = 0x0001
+                    h_proc = ctypes.windll.kernel32.OpenProcess(
+                        PROCESS_TERMINATE, False, pid
+                    )
+                    if h_proc:
+                        ctypes.windll.kernel32.TerminateProcess(h_proc, 1)
+                        ctypes.windll.kernel32.CloseHandle(h_proc)
+                else:
+                    import os, signal
+                    os.kill(pid, signal.SIGKILL)
         except Exception as e:
             logger.error(f"Failed to kill process for handle {handle}: {e}")
 
     def _build_hooked_clients_info():
         # Prune stale entries for handles whose windows no longer exist
-        all_handles = set(get_all_wizard_handles())
+        wizard_handles = set(get_all_wizard_handles())
+        pirate_handles = _pirate_handle_set()
+        all_handles = wizard_handles | pirate_handles
+        for pc in pirate_clients[:]:
+            if pc.window_handle not in pirate_handles or not pc.is_running():
+                _drop_pirate_client(pc)
+                launched_account_map.pop(pc.window_handle, None)
+                logger.info(f"Pirate101 client '{pc.title}' disconnected.")
         stale = [h for h in launched_account_map if h not in all_handles]
         for h in stale:
             nick = launched_account_map.pop(h)
@@ -1691,7 +2381,7 @@ async def main():
         for c in walker.clients:
             nick = launched_account_map.get(c.window_handle)
             hooked.append(
-                {"title": c.title, "handle": c.window_handle, "account_nick": nick}
+                {"title": c.title, "handle": c.window_handle, "account_nick": nick, "game": "wizard101"}
             )
             # Also detect accounts via player_gid for manually-hooked clients
             if not nick:
@@ -1700,9 +2390,35 @@ async def main():
                     vault_nick = wizlaunch.get_nickname_by_gid(gid)
                     if vault_nick:
                         managed_accounts.add(vault_nick)
-        # Unmanaged = running wizard handles not currently managed
+        for pc in pirate_clients:
+            hooked.append(
+                {
+                    "title": pc.title,
+                    "handle": pc.window_handle,
+                    "account_nick": launched_account_map.get(pc.window_handle),
+                    "game": PIRATE_GAME_ID,
+                }
+            )
+        # Which game each account is logged into; it cannot be in both at once.
+        active_accounts = {}
+        for info in hooked:
+            nick = info["account_nick"]
+            if nick is None and info["game"] == game_mode.WIZARD:
+                client = next(c for c in walker.clients if c.window_handle == info["handle"])
+                gid = getattr(client, "player_gid", None)
+                nick = wizlaunch.get_nickname_by_gid(gid) if gid else None
+            if nick:
+                active_accounts[nick] = {"game": info["game"], "title": info["title"]}
+        for handle, nick in launched_account_map.items():
+            game = game_mode.PIRATE if handle in pirate_handles else game_mode.WIZARD
+            active_accounts.setdefault(nick, {"game": game, "title": None})
+        for nick in launching_status:
+            game = launching_games.get(nick, game_mode.WIZARD)
+            active_accounts.setdefault(nick, {"game": game, "title": None})
+        # Unmanaged = running game handles not currently managed
         managed = set(walker._managed_handles)
-        unmanaged = sorted(all_handles - managed)
+        unmanaged = sorted(wizard_handles - managed)
+        unmanaged_pirate = sorted(pirate_handles - set(pirate_managed_handles))
         # Drop launch placeholders whose account is now hooked (its window exists and
         # renders as a real/hooking row), so the pre-spawn row hands off seamlessly.
         hooked_nicks = {info["account_nick"] for info in hooked if info["account_nick"]}
@@ -1712,9 +2428,14 @@ async def main():
         return {
             "hooked": hooked,
             "unmanaged": unmanaged,
+            "unmanaged_pirate": unmanaged_pirate,
             "managed_accounts": sorted(managed_accounts),
             "hooking": sorted(_hooking_in_progress),
-            "launching": [{"nick": n, "status": s} for n, s in launching_status.items()],
+            "active_accounts": active_accounts,
+            "launching": [
+                {"nick": n, "status": s, "game": launching_games.get(n, game_mode.WIZARD)}
+                for n, s in launching_status.items()
+            ],
         }
 
     def _send_hooked_clients_update():
@@ -1725,9 +2446,28 @@ async def main():
             )
         )
 
+    async def _apply_chained_teleport(client):
+        await client.modify_teleport_distance(
+            CHAINED_TELEPORT_DISTANCE if chained_teleport else 0
+        )
+
+    async def _apply_auto_puzzle(client):
+        # Ahmarra auto-puzzle is a hook-written memory flag; set it per the
+        # 'Auto Puzzle (Ahmarra)' General setting. Needs the hook active, so
+        # swallow+log if a client isn't fully hooked yet.
+        try:
+            if auto_puzzle_status:
+                await client.enable_auto_puzzle()
+            else:
+                await client.disable_auto_puzzle()
+        except Exception as e:
+            logger.debug(f"Failed to apply auto puzzle setting: {e}")
+
     async def _init_client_attrs(client):
         """Initialize all per-client attributes. Called once per client after hooking."""
         client_speeds[client.process_id] = await client.client_object.speed_multiplier()
+        await _apply_chained_teleport(client)
+        await _apply_auto_puzzle(client)
         client.combat_status = False
         client.questing_status = False
         client.sigil_status = False
@@ -1818,7 +2558,8 @@ async def main():
             logger.error(
                 f"Failed to auto-hook vault-launched client (handle {handle}): {e}"
             )
-            # Unmanage it so the detection loop retries on a later tick.
+            # A failed hook needs an explicit retry, not another attempt every tick.
+            released_handles.add(handle)
             if handle in walker._managed_handles:
                 walker._managed_handles.remove(handle)
             if nc in walker.clients:
@@ -1828,7 +2569,125 @@ async def main():
             _hooking_tasks.pop(handle, None)
             _send_hooked_clients_update()
 
+    pirate_playstyle_text = ""
+
+    async def _match_pirate_account(nc) -> bool:
+        """Tie a client to its vault account by the ID both games log in with."""
+        try:
+            uid = await nc.user_id()
+        except Exception as e:
+            logger.debug(f"[GID] '{nc.title}': exception {e}")
+            return False
+        if not uid:
+            return False
+        nc.player_gid = uid
+        nick = launched_account_map.get(nc.window_handle) or wizlaunch.get_nickname_by_gid(uid)
+        if nick:
+            launched_account_map[nc.window_handle] = nick
+            wizlaunch.update_player_gid(nick, uid)
+            logger.debug(f"[GID] '{nc.title}' is vault account '{nick}' ({_mask_uid(uid)})")
+        return bool(nick)
+
+    async def _finish_pirate_hook(nc):
+        await nc.activate_hooks()
+        await _match_pirate_account(nc)
+        pirate_playstyle.assign(pirate_playstyle_text, [nc])
+        try:
+            pirate_speeds[nc.process_id] = await nc.speed_multiplier()
+        except Exception:
+            pirate_speeds[nc.process_id] = 1.0
+        if "speed" in pirate_tasks:
+            try:
+                await nc.write_speed_multiplier(float(speed_multiplier))
+            except Exception:
+                pass
+        if pirate_drops_disabled:
+            try:
+                await nc.disable_drops()
+            except Exception as e:
+                logger.debug(f"Failed to disable drops: {e}")
+
+    async def _auto_hook_pirate_client(nc, handle):
+        """Pirate101 twin of _auto_hook_client for vault-launched clients."""
+        try:
+            await _finish_pirate_hook(nc)
+            nick = launched_account_map.get(handle)
+            logger.info(f"Auto-hooked vault-launched Pirate101 client '{nc.title}' ({nick}).")
+        except asyncio.CancelledError:
+            _drop_pirate_client(nc)
+            raise
+        except Exception as e:
+            logger.error(f"Failed to auto-hook Pirate101 client (handle {handle}): {e}")
+            _drop_pirate_client(nc, release=True)
+        finally:
+            _hooking_in_progress.discard(handle)
+            _hooking_tasks.pop(handle, None)
+            _send_hooked_clients_update()
+
+    async def _hook_pirate_client_manually(handle):
+        if handle in pirate_managed_handles:
+            logger.debug(f"Pirate101 handle {handle} already managed, skipping.")
+            _send_hooked_clients_update()
+            return
+        try:
+            nc = PirateClient(handle)
+        except Exception as e:
+            logger.error(f"Cannot open Pirate101 client (handle {handle}): {e}")
+            _send_hooked_clients_update()
+            return
+        pirate_managed_handles.append(handle)
+        pirate_clients.append(nc)
+        nc.title = _next_client_title(pirate_clients)
+        _hooking_in_progress.add(handle)
+        _send_hooked_clients_update()
+        try:
+            await _finish_pirate_hook(nc)
+            logger.info(f"Manually hooked Pirate101 client '{nc.title}' (handle {handle}).")
+        except Exception as e:
+            logger.error(f"Failed to hook Pirate101 client (handle {handle}): {e}")
+            _drop_pirate_client(nc)
+        finally:
+            _hooking_in_progress.discard(handle)
+            _send_hooked_clients_update()
+
+    async def _release_pirate_client(pc, release: bool):
+        _drop_pirate_client(pc, release=release)
+        await pirate_resizing_manager.teardown_client(pc)
+        try:
+            await pc.close()
+        except Exception as e:
+            logger.debug(f"Pirate101 unhook error for '{pc.title}': {e}")
+
+    async def verify_game_files(nicknames, game_path, game):
+        # The patcher runs on a worker thread and only flips this slot (atomic);
+        # polling it here keeps walker/GUI state on the event loop.
+        phase = {"stage": "verifying"}
+        fut = asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: wizpatch_runner.patch_game_files(
+                game_path,
+                game=game,
+                status_cb=lambda s: phase.__setitem__("stage", s),
+            ),
+        )
+        last_stage = "verifying"
+        while not fut.done():
+            if phase["stage"] != last_stage:
+                last_stage = phase["stage"]
+                for n in nicknames:
+                    if n in launching_status:
+                        launching_status[n] = last_stage
+                _send_hooked_clients_update()
+            await asyncio.sleep(0.1)
+        if not await fut:
+            logger.warning(
+                "[wizpatch] game-file verification failed or unavailable; "
+                "launching with existing files."
+            )
+
     async def handle_gui():
+        nonlocal pirate_playstyle_text
+        nonlocal selected_game, unavailable_actions
 
         async def handle_coord_error(error: wizwalker.errors.MemoryReadError):
             if await is_visible_by_path(foreground_client, play_button_path):
@@ -1843,13 +2702,19 @@ async def main():
 
         async def _highlight_entity_loop(client, entity_info):
             """Continuously update the highlight overlay at an entity's projected screen position."""
-            ex, ey, ez, entity_height = entity_info
+            entity, entity_height = entity_info
             half_w = entity_height * 0.3  # approximate half-width in world units
             try:
                 while True:
                     try:
-                        cam = await get_camera_state(client)
+                        cam = (
+                            pirate_camera_state(await client.camera_view())
+                            if isinstance(client, PirateClient)
+                            else await get_camera_state(client)
+                        )
                         if cam is not None:
+                            pos = await entity.location()
+                            ex, ey, ez = pos.x, pos.y, pos.z
                             # Project feet and head to get screen-space bounding rect
                             feet = project_point(cam, ex, ey, ez)
                             head = project_point(cam, ex, ey, ez + entity_height)
@@ -1917,7 +2782,7 @@ async def main():
                                     deimosgui.GUICommandType.UpdateHighlightBox, None
                                 )
                             )
-                    except wizwalker.errors.MemoryReadError:
+                    except (wizwalker.errors.MemoryReadError, PirateMemoryError):
                         pass
                     except Exception as e:
                         logger.debug(f"Highlight loop error: {e}")
@@ -1935,21 +2800,21 @@ async def main():
             try:
                 while True:
                     try:
-                        window = await get_window_from_path(
-                            client.root_window, name_path
-                        )
-                        if window and window is not False:
-                            rect = await window.scale_to_client()
+                        if isinstance(client, PirateClient):
+                            box = await client.window_rect_at(name_path)
+                        else:
+                            box = None
+                            window = await get_window_from_path(
+                                client.root_window, name_path
+                            )
+                            if window:
+                                rect = await window.scale_to_client()
+                                box = (rect.x1, rect.y1, rect.x2, rect.y2)
+                        if box:
                             gui_send_queue.put(
                                 deimosgui.GUICommand(
                                     deimosgui.GUICommandType.UpdateHighlightBox,
-                                    (
-                                        client.window_handle,
-                                        rect.x1,
-                                        rect.y1,
-                                        rect.x2,
-                                        rect.y2,
-                                    ),
+                                    (client.window_handle, *box),
                                 )
                             )
                         else:
@@ -1958,7 +2823,7 @@ async def main():
                                     deimosgui.GUICommandType.UpdateHighlightBox, None
                                 )
                             )
-                    except wizwalker.errors.MemoryReadError:
+                    except (wizwalker.errors.MemoryReadError, PirateMemoryError):
                         pass
                     except Exception as e:
                         logger.debug(f"UI highlight loop error: {e}")
@@ -1976,17 +2841,26 @@ async def main():
             try:
                 while True:
                     try:
-                        sprinter = SprintyClient(client)
-                        entities = await sprinter.get_base_entity_list()
-                        player_pos = await client.body.position()
+                        is_pirate = isinstance(client, PirateClient)
+                        if is_pirate:
+                            entities = await client.entities()
+                            player_pos = await client.body_position()
+                        else:
+                            sprinter = SprintyClient(client)
+                            entities = await sprinter.get_base_entity_list()
+                            player_pos = await client.body.position()
                         entity_data = []
                         for entity in entities:
-                            entity_pos = await entity.location()
-                            entity_name = await entity.object_name()
-                            gid = await entity.global_id_full()
                             entity_height = 170.0
+                            if is_pirate:
+                                entity_pos, entity_name, gid = entity.position, entity.name, entity.gid
+                                entity_height *= entity.scale
+                            else:
+                                entity_pos = await entity.location()
+                                entity_name = await entity.object_name()
+                                gid = await entity.global_id_full()
                             try:
-                                body = await entity.actor_body()
+                                body = None if is_pirate else await entity.actor_body()
                                 if body is not None:
                                     h = await body.height()
                                     s = await body.scale()
@@ -2001,6 +2875,7 @@ async def main():
                             display = f"{entity_name} (dist: {trunc(distance, 1)}) - XYZ({trunc(entity_pos.x, 3)}, {trunc(entity_pos.y, 3)}, {trunc(entity_pos.z, 3)})"
                             entity_data.append(
                                 {
+                                    "entity": entity,
                                     "name": entity_name,
                                     "x": entity_pos.x,
                                     "y": entity_pos.y,
@@ -2018,7 +2893,7 @@ async def main():
                                 entity_data,
                             )
                         )
-                    except wizwalker.errors.MemoryReadError:
+                    except (wizwalker.errors.MemoryReadError, PirateMemoryError):
                         pass
                     except Exception as e:
                         logger.debug(f"Entity stream error: {e}")
@@ -2044,6 +2919,9 @@ async def main():
         enemy_stats = []
         current_pos = None
         current_rotation = None
+        # The same three for the Pirate101 client in use
+        pirate_status = ("", XYZ(0, 0, 0), Orient(0, 0, 0))
+        pirate_shown = None
 
         # Pause/resume state for client disconnect resilience
         paused_task_names = None
@@ -2055,6 +2933,38 @@ async def main():
         last_prewarm_zone = None
 
         while True:
+            if pirate_mode():
+                pt = pirate_target()
+                try:
+                    if pt is not None:
+                        zone, pos, rot = await pt.zone_name(), XYZ(0, 0, 0), Orient(0, 0, 0)
+                        if await pt.in_world():
+                            at, facing = await pt.body_position(), await pt.orientation()
+                            pos = XYZ(trunc(at.x, 3), trunc(at.y, 3), trunc(at.z, 3))
+                            rot = Orient(*(trunc(angle, 3) for angle in facing[:3]))
+                        pirate_status = (zone, pos, rot)
+                        shown = (
+                            ("FreecamStatus", bool_to_string(await pt.is_freecam())),
+                            ("Title", f"Client: {pt.title}"),
+                            ("Zone", f"Zone: {zone}"),
+                            ("xyz", f"Position (XYZ): {pos.x}, {pos.y}, {pos.z}"),
+                            ("pry", f"Orientation (PRY): {rot.pitch}, {rot.roll}, {rot.yaw}"),
+                        )
+                    else:
+                        shown = (
+                            ("FreecamStatus", "Disabled"), ("Title", "Client: None"), ("Zone", "Zone: "),
+                            ("xyz", "Position (XYZ): "), ("pry", "Orientation (PRY): "),
+                        )
+                    if shown != pirate_shown:
+                        pirate_shown = shown
+                        for tag, text in shown:
+                            gui_send_queue.put(
+                                deimosgui.GUICommand(
+                                    deimosgui.GUICommandType.UpdateWindow, (tag, text, game_mode.PIRATE)
+                                )
+                            )
+                except Exception as e:
+                    logger.debug(f"Pirate101 status read failed for '{pt.title}': {e}")
             if walker.clients and foreground_client:
                 try:
                     current_zone = await foreground_client.zone_name()
@@ -2230,6 +3140,10 @@ async def main():
             elif not walker.clients:
                 await asyncio.sleep(0.1)
 
+            for pc in [c for c in pirate_clients if c.hooked and c.player_gid is None]:
+                if await _match_pirate_account(pc):
+                    _send_hooked_clients_update()
+
             # Retry user_id resolution for hooked clients that don't have one yet
             if initial_setup_complete and walker.clients:
                 for c in walker.clients:
@@ -2280,14 +3194,7 @@ async def main():
                     walker._managed_handles.append(handle)
                     nc = walker.client_cls(handle)
                     walker.clients.append(nc)
-                    existing_nums = set()
-                    for c in walker.clients:
-                        if c.title.startswith("p") and c.title[1:].isdigit():
-                            existing_nums.add(int(c.title[1:]))
-                    num = 1
-                    while num in existing_nums:
-                        num += 1
-                    nc.title = f"p{num}"
+                    nc.title = _next_client_title(walker.clients)
                     _hooking_in_progress.add(handle)
                     _send_hooked_clients_update()
                     # Apply the saved window/resolution/border config NOW (before
@@ -2305,6 +3212,28 @@ async def main():
                     _hooking_tasks[handle] = asyncio.create_task(
                         _auto_hook_client(nc, handle)
                     )
+
+                # Vault-launched Pirate101 clients hook the same way, into their own list.
+                pirate_handles = _pirate_handle_set()
+                pirate_unmanaged = pirate_handles - set(pirate_managed_handles) - released_handles
+                for handle in [h for h in launched_account_map if h in pirate_unmanaged]:
+                    if handle in _hooking_tasks:
+                        continue
+                    try:
+                        nc = PirateClient(handle)
+                    except Exception as e:
+                        logger.error(f"Cannot open Pirate101 client (handle {handle}): {e}")
+                        released_handles.add(handle)
+                        continue
+                    pirate_managed_handles.append(handle)
+                    pirate_clients.append(nc)
+                    nc.title = _next_client_title(pirate_clients)
+                    _hooking_in_progress.add(handle)
+                    _send_hooked_clients_update()
+                    _hooking_tasks[handle] = asyncio.create_task(
+                        _auto_hook_pirate_client(nc, handle)
+                    )
+                all_handles |= pirate_handles
 
                 # Reflect external window open/close in the manager UI.
                 current_handle_count = len(all_handles)
@@ -2396,22 +3325,21 @@ async def main():
                 while True:
                     com = recv_queue.get_nowait()
                     match com.com_type:
-                        case deimosgui.GUICommandType.Close:
-                            if len(walker.clients) != 0:
-                                raise deimosgui.ToolClosedException
-                            os._exit(
-                                0
-                            )  # "Fuck you, you're getting terminated homeboy" - Slack
-                        case deimosgui.GUICommandType.AttemptedClose:
-                            if not walker.clients:
-                                os._exit(0)
+                        case deimosgui.GUICommandType.Close | deimosgui.GUICommandType.AttemptedClose:
                             raise deimosgui.ToolClosedException
                         case deimosgui.GUICommandType.CheckForUpdates:
                             asyncio.create_task(_check_for_updates(manual=True))
                         case deimosgui.GUICommandType.ApplyUpdate:
                             asyncio.create_task(_do_apply_update())
+                        case deimosgui.GUICommandType.SetGame:
+                            game, unavailable = com.data
+                            if game != selected_game:
+                                logger.debug(f"Switched to {game_mode.GAMES[game]}.")
+                            selected_game, unavailable_actions = game, set(unavailable)
+                            # They come back, for this game, once one of its windows is focused.
+                            await disable_hotkeys()
                         case deimosgui.GUICommandType.ToggleOption:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
@@ -2421,6 +3349,12 @@ async def main():
                                     await toggle_speed_hotkey()
                                 case GUIKeys.toggle_combat:
                                     await toggle_combat_hotkey()
+                                case GUIKeys.toggle_combat_speedup:
+                                    await toggle_combat_speedup_hotkey()
+                                case GUIKeys.toggle_auto_chest:
+                                    await toggle_pirate_task("chests", "Chest", pirate_auto_chest, "auto chest")
+                                case GUIKeys.toggle_auto_wisps:
+                                    await toggle_pirate_task("wisps", "Wisps", pirate_auto_wisps, "auto wisps")
                                 case GUIKeys.toggle_dialogue:
                                     await toggle_dialogue_hotkey()
                                 case GUIKeys.toggle_sigil:
@@ -2438,8 +3372,8 @@ async def main():
                                 # case 'Side Quests':
                                 # 	await toggle_side_quests()
                                 case GUIKeys.toggle_camera_collision:
-                                    if foreground_client:
-                                        camera: ElasticCameraController = await foreground_client.game_client.elastic_camera_controller()
+                                    if client := target_client():
+                                        camera = await elastic_camera(client)
                                         collision_status = (
                                             await camera.check_collisions()
                                         )
@@ -2459,27 +3393,31 @@ async def main():
                                 case _:
                                     logger.debug(f"Unknown window toggle: {com.data}")
                         case deimosgui.GUICommandType.Copy:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
+                            zone, pos, rot = (
+                                pirate_status if pirate_mode()
+                                else (current_zone, current_pos, current_rotation)
+                            )
                             match com.data:
                                 case GUIKeys.copy_zone:
                                     logger.debug("Copied Zone")
-                                    pyperclip.copy(current_zone)
+                                    pyperclip.copy(zone)
                                 case GUIKeys.copy_position:
                                     logger.debug("Copied Position")
                                     pyperclip.copy(
-                                        f"XYZ({current_pos.x}, {current_pos.y}, {current_pos.z})"
+                                        f"XYZ({pos.x}, {pos.y}, {pos.z})"
                                     )
                                 case GUIKeys.copy_rotation:
                                     logger.debug("Copied Rotation")
                                     pyperclip.copy(
-                                        f"Orient({current_rotation.pitch}, {current_rotation.roll}, {current_rotation.yaw})"
+                                        f"Orient({rot.pitch}, {rot.roll}, {rot.yaw})"
                                     )
                                 case GUIKeys.copy_entity_list:
-                                    if foreground_client:
+                                    if target_client():
                                         logger.debug("Opening Entity List")
                                         gui_send_queue.put(
                                             deimosgui.GUICommand(
@@ -2487,16 +3425,16 @@ async def main():
                                             )
                                         )
                                 case GUIKeys.copy_camera_position:
-                                    if foreground_client:
-                                        camera = await foreground_client.game_client.selected_camera_controller()
+                                    if client := target_client():
+                                        camera = await selected_camera(client)
                                         camera_pos = await camera.position()
                                         logger.debug("Copied Selected Camera Position")
                                         pyperclip.copy(
                                             f"XYZ({camera_pos.x}, {camera_pos.y}, {camera_pos.z})"
                                         )
                                 case GUIKeys.copy_camera_rotation:
-                                    if foreground_client:
-                                        camera = await foreground_client.game_client.selected_camera_controller()
+                                    if client := target_client():
+                                        camera = await selected_camera(client)
                                         (
                                             camera_pitch,
                                             camera_roll,
@@ -2504,10 +3442,25 @@ async def main():
                                         ) = await camera.orientation()
                                         logger.debug("Copied Camera Rotations")
                                         pyperclip.copy(
-                                            f"Orient({camera_pitch}, {camera_roll}, {camera_pitch})"
+                                            f"Orient({camera_pitch}, {camera_roll}, {camera_yaw})"
                                         )
                                 case GUIKeys.copy_ui_tree:
-                                    if foreground_client:
+                                    if (pt := pirate_target()) is not None:
+                                        tree = await pt.window_tree(max_depth=16)
+                                        lines = [f"{'-' * depth} [{name}] {kind}" for depth, name, kind, _ in tree]
+                                        ui_tree = "\n".join(lines) + "\n"
+                                        texts = {line: node[3] for line, node in zip(lines, tree) if node[3]}
+                                        logger.debug(f"Copied UI Tree for Pirate101 client {pt.title}")
+                                        pyperclip.copy(ui_tree)
+                                        if tree:
+                                            logger.success("Available UI Paths:")
+                                            gui_send_queue.put(
+                                                deimosgui.GUICommand(
+                                                    deimosgui.GUICommandType.ShowUITreePopup,
+                                                    (ui_tree, texts),
+                                                )
+                                            )
+                                    elif foreground_client:
                                         foreground: Client = foreground_client
                                         ui_tree = ""
                                         ui_tree_texts = {}
@@ -2602,7 +3555,7 @@ async def main():
                                 case _:
                                     logger.debug(f"Unknown copy value: {com.data}")
                         case deimosgui.GUICommandType.Teleport:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
@@ -2617,69 +3570,36 @@ async def main():
                                 case _:
                                     logger.debug(f"Unknown teleport type: {com.data}")
                         case deimosgui.GUICommandType.CustomTeleport:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                x_input = param_input(com.data["X"], current_pos.x)
-                                y_input = param_input(com.data["Y"], current_pos.y)
-                                z_input = param_input(com.data["Z"], current_pos.z)
-                                yaw_input = param_input(
-                                    com.data["Yaw"], current_rotation.yaw
+                            if client := target_client():
+                                _, pos, rot = (
+                                    pirate_status if pirate_mode()
+                                    else (None, current_pos, current_rotation)
                                 )
+                                x_input = param_input(com.data["X"], pos.x)
+                                y_input = param_input(com.data["Y"], pos.y)
+                                z_input = param_input(com.data["Z"], pos.z)
+                                yaw_input = param_input(com.data["Yaw"], rot.yaw)
                                 custom_xyz = XYZ(x=x_input, y=y_input, z=z_input)
                                 logger.debug(
-                                    f"Teleporting client {foreground_client.title} to {custom_xyz}, yaw= {yaw_input}"
+                                    f"Teleporting client {client.title} to {custom_xyz}, yaw= {yaw_input}"
                                 )
-                                await foreground_client.teleport(custom_xyz)
-                                await foreground_client.body.write_yaw(yaw_input)
+                                await client.teleport(custom_xyz)
+                                await (client if pirate_mode() else client.body).write_yaw(yaw_input)
                         case deimosgui.GUICommandType.EntityTeleport:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                sprinter = SprintyClient(foreground_client)
-                                gid_str = (
-                                    com.data.get("gid", "")
-                                    if isinstance(com.data, dict)
-                                    else ""
-                                )
-                                name_str = (
-                                    com.data.get("name", "")
-                                    if isinstance(com.data, dict)
-                                    else str(com.data)
-                                )
-                                target_entity = None
-                                if gid_str:
-                                    try:
-                                        target_gid = int(gid_str)
-                                        entities = await sprinter.get_base_entity_list()
-                                        for entity in entities:
-                                            if (
-                                                await entity.global_id_full()
-                                                == target_gid
-                                            ):
-                                                target_entity = entity
-                                                break
-                                    except (ValueError, TypeError):
-                                        logger.error(f"Invalid GID: {gid_str}")
-                                if target_entity is None and name_str:
-                                    entities = await sprinter.get_base_entities_with_vague_name(
-                                        name_str
-                                    )
-                                    if entities:
-                                        target_entity = (
-                                            await sprinter.find_closest_of_entities(
-                                                entities
-                                            )
-                                        )
-                                if target_entity:
-                                    entity_pos = await target_entity.location()
-                                    await foreground_client.teleport(entity_pos)
+                            if client := target_client():
+                                entity = await find_target_entity(client, com.data)
+                                if entity:
+                                    await client.teleport(await entity.location())
                         case deimosgui.GUICommandType.SelectEnemy:
                             if not walker.clients:
                                 gui_send_queue.put(
@@ -2795,14 +3715,14 @@ async def main():
                                     )
                                 )
                         case deimosgui.GUICommandType.XYZSync:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
                             await xyz_sync_hotkey()
                         case deimosgui.GUICommandType.XPress:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
@@ -2816,7 +3736,7 @@ async def main():
                                 continue
                             await friend_teleport_sync_hotkey()
                         case deimosgui.GUICommandType.ToggleDialogueSideQuests:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
@@ -2844,7 +3764,9 @@ async def main():
                                     if action_id == "kill_tool"
                                     else _make_hotkey_callback(action_id)
                                 )
-                                if hotkey_status or action_id == "kill_tool":
+                                if (
+                                    hotkey_status and action_id not in unavailable_actions
+                                ) or action_id == "kill_tool":
                                     mods = ModifierKeys.NOREPEAT
                                     for m in new_mods:
                                         mods |= ModifierKeys[m]
@@ -2866,58 +3788,24 @@ async def main():
                                 f"Hotkey rebound: {action_id} -> {new_key} {new_mods}"
                             )
                         case deimosgui.GUICommandType.AnchorCam:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                if freecam_status:
+                            if client := target_client():
+                                if await in_freecam(client):
                                     await toggle_freecam_hotkey()
-                                camera = await foreground_client.game_client.elastic_camera_controller()
-                                sprinter = SprintyClient(foreground_client)
-                                gid_str = (
-                                    com.data.get("gid", "")
-                                    if isinstance(com.data, dict)
-                                    else ""
-                                )
-                                name_str = (
-                                    com.data.get("name", "")
-                                    if isinstance(com.data, dict)
-                                    else str(com.data)
-                                )
-                                target_entity = None
-                                if gid_str:
-                                    try:
-                                        target_gid = int(gid_str)
-                                        entities = await sprinter.get_base_entity_list()
-                                        for entity in entities:
-                                            if (
-                                                await entity.global_id_full()
-                                                == target_gid
-                                            ):
-                                                target_entity = entity
-                                                break
-                                    except (ValueError, TypeError):
-                                        logger.error(f"Invalid GID: {gid_str}")
-                                if target_entity is None and name_str:
-                                    entities = await sprinter.get_base_entities_with_vague_name(
-                                        name_str
-                                    )
-                                    if entities:
-                                        target_entity = (
-                                            await sprinter.find_closest_of_entities(
-                                                entities
-                                            )
-                                        )
-                                if target_entity:
-                                    entity_name = await target_entity.object_name()
+                                camera = await elastic_camera(client)
+                                entity = await find_target_entity(client, com.data)
+                                if entity and pirate_mode():
+                                    logger.debug(f"Anchoring camera to entity {entity.name}")
+                                    await camera.write_target(entity.address)
+                                elif entity:
                                     logger.debug(
-                                        f"Anchoring camera to entity {entity_name}"
+                                        f"Anchoring camera to entity {await entity.object_name()}"
                                     )
-                                    await camera.write_attached_client_object(
-                                        target_entity
-                                    )
+                                    await camera.write_attached_client_object(entity)
                         # case deimosgui.GUICommandType.SetPetWorld:
                         # 	if (com.data[1] is None):
                         # 		logger.debug('Invalid pet world selected!')
@@ -2925,15 +3813,15 @@ async def main():
                         # 		logger.debug(f'Setting Auto Pet World to {com.data[1]}')
                         # 		assign_pet_level(com.data[1])
                         case deimosgui.GUICommandType.SetCamPosition:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                if not freecam_status:
+                            if client := target_client():
+                                if not await in_freecam(client):
                                     await toggle_freecam_hotkey()
-                                camera: DynamicCameraController = await foreground_client.game_client.selected_camera_controller()
+                                camera = await selected_camera(client)
                                 camera_pos: XYZ = await camera.position()
                                 (
                                     camera_pitch,
@@ -2957,13 +3845,13 @@ async def main():
                                     Orient(pitch_input, roll_input, yaw_input)
                                 )
                         case deimosgui.GUICommandType.SetCamDistance:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                camera = await foreground_client.game_client.elastic_camera_controller()
+                            if client := target_client():
+                                camera = await elastic_camera(client)
                                 current_zoom = await camera.distance()
                                 current_min = await camera.min_distance()
                                 current_max = await camera.max_distance()
@@ -2980,27 +3868,28 @@ async def main():
                                     await camera.write_distance(distance_input)
                                 if com.data["Min"]:
                                     await camera.write_min_distance(min_input)
-                                    await camera.write_zoom_resolution(min_input)
+                                    if not pirate_mode():
+                                        await camera.write_zoom_resolution(min_input)
                                 if com.data["Max"]:
                                     await camera.write_max_distance(max_input)
                         case deimosgui.GUICommandType.PopulateCamera:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                camera = await foreground_client.game_client.selected_camera_controller()
+                            if client := target_client():
+                                camera = await selected_camera(client)
                                 camera_pos = await camera.position()
                                 (
                                     camera_pitch,
                                     camera_roll,
                                     camera_yaw,
                                 ) = await camera.orientation()
-                                elastic_camera = await foreground_client.game_client.elastic_camera_controller()
-                                current_zoom = await elastic_camera.distance()
-                                current_min = await elastic_camera.min_distance()
-                                current_max = await elastic_camera.max_distance()
+                                elastic = await elastic_camera(client)
+                                current_zoom = await elastic.distance()
+                                current_min = await elastic.min_distance()
+                                current_max = await elastic.max_distance()
                                 gui_send_queue.put(
                                     deimosgui.GUICommand(
                                         deimosgui.GUICommandType.UpdateWindow,
@@ -3065,13 +3954,16 @@ async def main():
                                     "Populated camera fields with current values."
                                 )
                         case deimosgui.GUICommandType.PopulatePlayerGID:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if foreground_client:
-                                gid = await foreground_client.game_client.player_gid()
+                            if client := target_client():
+                                gid = await (
+                                    client.global_id() if pirate_mode()
+                                    else client.game_client.player_gid()
+                                )
                                 gui_send_queue.put(
                                     deimosgui.GUICommand(
                                         deimosgui.GUICommandType.UpdateWindow,
@@ -3155,18 +4047,19 @@ async def main():
                                     ]
                                 )
                         case deimosgui.GUICommandType.ExecuteFlythrough:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
 
-                            async def _flythrough():
+                            async def _flythrough(client, commands):
                                 try:
+                                    await enter_freecam(client)
                                     await execute_flythrough(
-                                        foreground_client, com.data
+                                        await selected_camera(client), commands
                                     )
-                                    await foreground_client.camera_elastic()
+                                    await leave_freecam(client)
                                 finally:
                                     gui_send_queue.put(
                                         deimosgui.GUICommand(
@@ -3175,8 +4068,9 @@ async def main():
                                         )
                                     )
 
-                            if foreground_client:
-                                flythrough_task = asyncio.create_task(_flythrough())
+                            if client := target_client():
+                                flythrough_client = client
+                                flythrough_task = asyncio.create_task(_flythrough(client, com.data))
                                 gui_send_queue.put(
                                     deimosgui.GUICommand(
                                         deimosgui.GUICommandType.UpdateWindow,
@@ -3184,19 +4078,11 @@ async def main():
                                     )
                                 )
                         case deimosgui.GUICommandType.KillFlythrough:
-                            if not walker.clients:
-                                logger.info(
-                                    "This GUI option requires hooks to be active, skipping."
-                                )
-                                continue
-                            if (
-                                flythrough_task is not None
-                                and not flythrough_task.cancelled()
-                            ):
+                            if flythrough_task is not None and not flythrough_task.done():
                                 flythrough_task.cancel()
-                                flythrough_task = None
-                                await asyncio.sleep(0)
-                                await foreground_client.camera_elastic()
+                                await asyncio.gather(flythrough_task, return_exceptions=True)
+                                await leave_freecam(flythrough_client)
+                            flythrough_task = None
                             gui_send_queue.put(
                                 deimosgui.GUICommand(
                                     deimosgui.GUICommandType.UpdateWindow,
@@ -3206,19 +4092,17 @@ async def main():
                         case deimosgui.GUICommandType.HighlightEntity:
                             if highlight_task and not highlight_task.done():
                                 highlight_task.cancel()
-                            if foreground_client and com.data:
+                            if (client := target_client()) and com.data:
                                 highlight_task = asyncio.create_task(
-                                    _highlight_entity_loop(foreground_client, com.data)
+                                    _highlight_entity_loop(client, com.data)
                                 )
 
                         case deimosgui.GUICommandType.HighlightUIWindow:
                             if highlight_task and not highlight_task.done():
                                 highlight_task.cancel()
-                            if foreground_client and com.data:
+                            if (client := target_client()) and com.data:
                                 highlight_task = asyncio.create_task(
-                                    _highlight_ui_window_loop(
-                                        foreground_client, com.data
-                                    )
+                                    _highlight_ui_window_loop(client, com.data)
                                 )
 
                         case deimosgui.GUICommandType.ClearHighlight:
@@ -3234,9 +4118,9 @@ async def main():
                         case deimosgui.GUICommandType.StartEntityStream:
                             if entity_stream_task and not entity_stream_task.done():
                                 entity_stream_task.cancel()
-                            if foreground_client:
+                            if client := target_client():
                                 entity_stream_task = asyncio.create_task(
-                                    _entity_stream_loop(foreground_client)
+                                    _entity_stream_loop(client)
                                 )
 
                         case deimosgui.GUICommandType.StopEntityStream:
@@ -3435,6 +4319,10 @@ async def main():
                                 )
                             )
                         case deimosgui.GUICommandType.SetPlaystyles:
+                            if pirate_mode():
+                                pirate_playstyle_text = str(com.data)
+                                pirate_playstyle.assign(pirate_playstyle_text, pirate_clients)
+                                continue
                             if not walker.clients:
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
@@ -3450,7 +4338,7 @@ async def main():
                             await toggle_combat_hotkey(False)
                             await toggle_combat_hotkey(False)
                         case deimosgui.GUICommandType.SetScale:
-                            if not walker.clients:
+                            if not selected_clients():
                                 logger.info(
                                     "This GUI option requires hooks to be active, skipping."
                                 )
@@ -3459,8 +4347,8 @@ async def main():
                             logger.debug(f"Set Scale to {desired_scale}")
                             await asyncio.gather(
                                 *[
-                                    client.body.write_scale(desired_scale)
-                                    for client in walker.clients
+                                    (client if pirate_mode() else client.body).write_scale(desired_scale)
+                                    for client in selected_clients()
                                 ]
                             )
 
@@ -3473,11 +4361,18 @@ async def main():
                             )
 
                         case deimosgui.GUICommandType.SaveAccount:
-                            nickname, steam = com.data
+                            nickname, steam, creds = com.data
                             try:
-                                await asyncio.to_thread(
-                                    wizlaunch.prompt_save_account, nickname
-                                )
+                                if creds is None:
+                                    # Windows: the OS CredUI dialog collects them.
+                                    await asyncio.to_thread(
+                                        wizlaunch.prompt_save_account, nickname
+                                    )
+                                else:
+                                    username, password = creds
+                                    await asyncio.to_thread(
+                                        wizlaunch.save_account, nickname, username, password
+                                    )
                                 # Persist the per-account Steam-mode choice so the
                                 # entry is fully configured (and validates clean).
                                 wizlaunch.set_account_steam(nickname, bool(steam))
@@ -3516,16 +4411,9 @@ async def main():
                             nicknames, game_path = com.data
                             if not game_path:
                                 game_path = str(utils.get_wiz_install())
-                            else:
-                                utils.override_wiz_install_location(game_path)
-                            # Filter out accounts already managed (hooked) by launch map or player_gid
-                            already_managed = set(launched_account_map.values())
-                            for c in walker.clients:
-                                gid = getattr(c, "player_gid", None)
-                                if gid:
-                                    vault_nick = wizlaunch.get_nickname_by_gid(gid)
-                                    if vault_nick:
-                                        already_managed.add(vault_nick)
+                            game_path = str(configure_game_install(game_path))
+                            utils.override_wiz_install_location(game_path)
+                            already_managed = _build_hooked_clients_info()["active_accounts"]
                             nicknames = [
                                 n for n in nicknames if n not in already_managed
                             ]
@@ -3543,6 +4431,7 @@ async def main():
                             if nicknames:
                                 for n in nicknames:
                                     launching_status[n] = "verifying" if verify else "launching"
+                                    launching_games[n] = game_mode.WIZARD
                                 _send_hooked_clients_update()
                             # Clear any released handles so newly launched clients get auto-hooked
                             released_handles.clear()
@@ -3554,32 +4443,7 @@ async def main():
                             # Optionally verify/patch game files before spawning the client.
                             # Opt-in ("verify_patch_files"); a failure only warns — we still launch.
                             if nicknames and verify:
-                                loop = asyncio.get_running_loop()
-                                # The patcher runs on a worker thread and only flips this slot
-                                # (atomic). The main loop polls it and pushes status updates from
-                                # here, where touching walker/GUI state is safe.
-                                phase = {"stage": "verifying"}
-                                fut = loop.run_in_executor(
-                                    None,
-                                    lambda: wizpatch_runner.patch_game_files(
-                                        game_path,
-                                        status_cb=lambda s: phase.__setitem__("stage", s),
-                                    ),
-                                )
-                                last_stage = "verifying"
-                                while not fut.done():
-                                    if phase["stage"] != last_stage:
-                                        last_stage = phase["stage"]
-                                        for n in nicknames:
-                                            if n in launching_status:
-                                                launching_status[n] = last_stage
-                                        _send_hooked_clients_update()
-                                    await asyncio.sleep(0.1)
-                                if not await fut:
-                                    logger.warning(
-                                        "[wizpatch] game-file verification failed or unavailable; "
-                                        "launching with existing files."
-                                    )
+                                await verify_game_files(nicknames, game_path, game_mode.WIZARD)
                             # Spawn+login stage.
                             if nicknames:
                                 for n in nicknames:
@@ -3617,27 +4481,93 @@ async def main():
                                 if nicknames:
                                     _send_hooked_clients_update()
 
+                        case deimosgui.GUICommandType.LaunchPirateInstance:
+                            nicknames, pirate_path = com.data
+                            install = find_pirate_install(pirate_path or None)
+                            if install is None:
+                                logger.error(
+                                    "Pirate101 install not found; set its path in the Launcher settings."
+                                )
+                                continue
+                            pirate_path = str(configure_pirate_install(install))
+                            already_managed = _build_hooked_clients_info()["active_accounts"]
+                            nicknames = [n for n in nicknames if n not in already_managed]
+                            if not nicknames:
+                                logger.info(
+                                    "All selected accounts are already launched and hooked."
+                                )
+                                continue
+                            logger.info(f"Launching {len(nicknames)} Pirate101 instance(s)...")
+                            verify = bool(settings.get_setting("verify_patch_files"))
+                            for n in nicknames:
+                                launching_status[n] = "verifying" if verify else "launching"
+                                launching_games[n] = game_mode.PIRATE
+                            released_handles.clear()
+                            _send_hooked_clients_update()
+                            gui_send_queue.put(
+                                deimosgui.GUICommand(
+                                    deimosgui.GUICommandType.ClearLaunchCheckboxes
+                                )
+                            )
+                            if verify:
+                                await verify_game_files(nicknames, pirate_path, game_mode.PIRATE)
+                                for n in nicknames:
+                                    if n in launching_status:
+                                        launching_status[n] = "launching"
+                                _send_hooked_clients_update()
+                            prepare_pirate_freecam(install)
+                            results = {}
+                            _t_launch = time.time()
+                            try:
+                                results = await asyncio.to_thread(
+                                    wizlaunch.launch_instances,
+                                    nicknames,
+                                    pirate_path,
+                                    game=PIRATE_GAME_ID,
+                                )
+                                for nickname, handle in results.items():
+                                    launched_account_map[handle] = nickname
+                                    logger.info(f"Launched Pirate101 client for '{nickname}'.")
+                                logger.info(
+                                    f"launch_instances (pirate101) returned {len(results)}/{len(nicknames)} "
+                                    f"in {time.time() - _t_launch:.1f}s"
+                                )
+                            except Exception as e:
+                                logger.error(f"Error launching Pirate101 instances: {e}")
+                            finally:
+                                for n in nicknames:
+                                    if n not in results:
+                                        launching_status.pop(n, None)
+                                _send_hooked_clients_update()
+
                         case deimosgui.GUICommandType.ReorderAccounts:
                             wizlaunch.reorder_accounts(com.data)
 
                         case deimosgui.GUICommandType.ReorderClients:
                             handles = com.data
-                            client_map = {c.window_handle: c for c in walker.clients}
+                            clients = pirate_clients if pirate_mode() else walker.clients
+                            client_map = {c.window_handle: c for c in clients}
                             new_order = [
                                 client_map[h] for h in handles if h in client_map
                             ]
                             remaining = [
                                 c
-                                for c in walker.clients
+                                for c in clients
                                 if c.window_handle not in set(handles)
                             ]
-                            walker.clients[:] = new_order + remaining
-                            for i, c in enumerate(walker.clients):
+                            clients[:] = new_order + remaining
+                            for i, c in enumerate(clients):
                                 c.title = f"p{i + 1}"
                             _send_hooked_clients_update()
 
                         case deimosgui.GUICommandType.UnhookClient:
                             handle = com.data
+                            pc = next((c for c in pirate_clients if c.window_handle == handle), None)
+                            if pc is not None:
+                                await _release_pirate_client(pc, release=True)
+                                logger.info(f"Unhooked Pirate101 client (handle {handle}).")
+                                _send_hooked_clients_update()
+                                continue
                             for c in walker.clients[:]:
                                 if c.window_handle == handle:
                                     # Stop managing the handle BEFORE tearing down so
@@ -3653,7 +4583,7 @@ async def main():
                                     # jumps patched into the game = dangling jump =
                                     # crash. Must happen before c.close().
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -3674,6 +4604,9 @@ async def main():
                             handle = com.data
                             # Remove from released set so it can be managed
                             released_handles.discard(handle)
+                            if handle in _pirate_handle_set():
+                                await _hook_pirate_client_manually(handle)
+                                continue
                             # Check handle is still valid and not already managed
                             if handle in walker._managed_handles:
                                 logger.debug(
@@ -3687,17 +4620,15 @@ async def main():
                                 _send_hooked_clients_update()
                                 continue
                             # Create client, assign title, hook, init
+                            try:
+                                nc = walker.client_cls(handle)
+                            except Exception as e:
+                                logger.error(f"Cannot open client (handle {handle}): {e}")
+                                _send_hooked_clients_update()
+                                continue
                             walker._managed_handles.append(handle)
-                            nc = walker.client_cls(handle)
                             walker.clients.append(nc)
-                            existing_nums = set()
-                            for c in walker.clients:
-                                if c.title.startswith("p") and c.title[1:].isdigit():
-                                    existing_nums.add(int(c.title[1:]))
-                            num = 1
-                            while num in existing_nums:
-                                num += 1
-                            nc.title = f"p{num}"
+                            nc.title = _next_client_title(walker.clients)
                             _hooking_in_progress.add(handle)
                             _send_hooked_clients_update()
                             try:
@@ -3727,6 +4658,15 @@ async def main():
 
                         case deimosgui.GUICommandType.KillClient:
                             handle = com.data
+                            pc = next((c for c in pirate_clients if c.window_handle == handle), None)
+                            if pc is not None:
+                                await _release_pirate_client(pc, release=False)
+                                launched_account_map.pop(handle, None)
+                                _kill_process_by_handle(handle)
+                                released_handles.discard(handle)
+                                logger.info(f"Killed Pirate101 client (handle {handle}).")
+                                _send_hooked_clients_update()
+                                continue
                             # If handle belongs to a hooked client, unhook first
                             for c in walker.clients[:]:
                                 if c.window_handle == handle:
@@ -3737,7 +4677,7 @@ async def main():
                                     # close() clears the codecave (dangling jump =
                                     # crash, even briefly before the process dies).
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -3760,6 +4700,34 @@ async def main():
 
                         case deimosgui.GUICommandType.RelaunchClient:
                             handle, nickname = com.data
+                            pc = next((c for c in pirate_clients if c.window_handle == handle), None)
+                            if pc is not None:
+                                await _release_pirate_client(pc, release=False)
+                                launched_account_map.pop(handle, None)
+                                _kill_process_by_handle(handle)
+                                released_handles.discard(handle)
+                                logger.info(
+                                    f"Killed Pirate101 client for relaunch (handle {handle}, account '{nickname}')."
+                                )
+                                _send_hooked_clients_update()
+                                try:
+                                    install = find_pirate_install(
+                                        settings.get_setting("pirate_game_path")
+                                    )
+                                    if install is None:
+                                        raise RuntimeError("Pirate101 install not found")
+                                    pirate_path = str(configure_pirate_install(install))
+                                    prepare_pirate_freecam(install)
+                                    await asyncio.sleep(1)
+                                    new_handle = await asyncio.to_thread(
+                                        wizlaunch.launch_instance, nickname, pirate_path, game=PIRATE_GAME_ID
+                                    )
+                                    launched_account_map[new_handle] = nickname
+                                    logger.info(f"Relaunched Pirate101 client for '{nickname}'.")
+                                    _send_hooked_clients_update()
+                                except Exception as e:
+                                    logger.error(f"Error relaunching Pirate101 '{nickname}': {e}")
+                                continue
                             # Unhook the hooked client
                             for c in walker.clients[:]:
                                 if c.window_handle == handle:
@@ -3770,7 +4738,7 @@ async def main():
                                     # close() clears the codecave (dangling jump =
                                     # crash, even briefly before the process dies).
                                     try:
-                                        await client_resizing_manager.teardown_client(handle)
+                                        await client_resizing_manager.teardown_client(handle, c)
                                     except Exception as e:
                                         logger.opt(exception=e).debug(
                                             f"resize teardown failed for {handle}"
@@ -3808,6 +4776,10 @@ async def main():
                         case deimosgui.GUICommandType.UpdateSettings:
                             global \
                                 speed_multiplier, \
+                                combat_speedup, \
+                                use_wounded_companions, \
+                                pick_companions, \
+                                pick_powers, \
                                 use_potions, \
                                 rpc_status, \
                                 drop_status, \
@@ -3827,11 +4799,21 @@ async def main():
                                 automatic_team_based_combat, \
                                 discard_duplicate_cards
                             global check_for_updates, auto_install_updates
+                            global chained_teleport
+                            global auto_puzzle_status
                             settings_dict = com.data
                             for key, value in settings_dict.items():
                                 match key:
                                     case "speed_multiplier":
                                         speed_multiplier = value
+                                    case "combat_speedup":
+                                        combat_speedup = value
+                                    case "use_wounded_companions":
+                                        use_wounded_companions = value
+                                    case "pick_companions":
+                                        pick_companions = value
+                                    case "pick_powers":
+                                        pick_powers = value
                                     case "use_potions":
                                         use_potions = value
                                     case "rich_presence":
@@ -3870,12 +4852,38 @@ async def main():
                                         auto_install_updates = value
                                     case "client_resizing":
                                         client_resizing = value
+                                    case "chained_teleport":
+                                        chained_teleport = value
+                                        for c in walker.clients:
+                                            try:
+                                                await _apply_chained_teleport(c)
+                                            except Exception as e:
+                                                logger.debug(f"Failed to apply chained teleport setting: {e}")
+                                    case "auto_puzzle":
+                                        auto_puzzle_status = value
+                                        for c in walker.clients:
+                                            await _apply_auto_puzzle(c)
                             logger.debug(
                                 f"Settings updated: {list(settings_dict.keys())}"
                             )
 
             except queue.Empty:
                 pass
+            except deimosgui.ToolClosedException:
+                # The user asked to close while clients are attached. This is the
+                # graceful-shutdown signal, NOT a crashed handler — let it propagate
+                # out of handle_gui so the main loop runs tool_finish() (unhooks every
+                # client and restores each patched site) before the process exits.
+                # Swallowing it here is what left the GUI running with clients hooked.
+                raise
+            except Exception as _cmd_err:
+                # Containment: a command/hotkey handler raised. Log it and keep the
+                # command loop alive. Letting it escape kills handle_gui, which
+                # silently freezes the whole GUI (every later click ignored). A single
+                # unsupported feature (e.g. freecam needing remote thread exec on Linux)
+                # must never brick the app.
+                _ct = getattr(locals().get("com"), "com_type", "?")
+                logger.opt(exception=_cmd_err).error(f"Command handler for {_ct} crashed (continuing)")
 
             if walker.clients:
                 gui_send_queue.put(
@@ -3929,52 +4937,19 @@ async def main():
             except Exception:
                 pass
 
-        rpc = None
-        client: Client = None
-        while True:
-            # Connect / reconnect
-            if rpc is None:
-                try:
-                    rpc = AioPresence(1000159655357587566)
-                    await rpc.connect()
-                except Exception as e:
-                    logger.debug(f"Discord RPC connection failed: {e}")
-                    await _close_rpc(rpc)
-                    rpc = None
-                    await asyncio.sleep(15)
-                    continue
+        async def pirate_place(zone_name):
+            """How to call a zone: its world, then its own name if that adds anything."""
+            nonlocal pirate_zones
+            if pirate_zones is None:
+                install = find_pirate_install(settings.get_setting("pirate_game_path"))
+                if install is None:
+                    return zone_name.split("/")[0]
+                pirate_zones = ZoneNames(install)
+            world = await asyncio.to_thread(pirate_zones.world, zone_name)
+            zone = await asyncio.to_thread(pirate_zones.zone, zone_name)
+            return f"{world} - {zone}" if zone and zone != world else world
 
-            await asyncio.sleep(1)
-
-            # Disconnect RPC when no clients are managed
-            if not walker.clients:
-                if rpc is not None:
-                    try:
-                        await rpc.clear()
-                    except Exception:
-                        pass
-                    await _close_rpc(rpc)
-                    rpc = None
-                client = None
-                continue
-
-            # Pick the foreground client, or fall back to first
-            client = walker.clients[0]
-            for c in walker.clients:
-                if c.is_foreground:
-                    client = c
-                    break
-
-            # If our tracked client was removed, reset
-            if client not in walker.clients:
-                client = walker.clients[0]
-
-            try:
-                zone_name = await client.zone_name()
-            except Exception:
-                client = None
-                continue
-
+        async def wizard_place(zone_name):
             if zone_name:
                 zone_list = zone_name.split("/")
                 if len(zone_list):
@@ -4071,26 +5046,87 @@ async def main():
                         status_str = _world or _world_seg
                         end_zone = f" - {_zone_display}"
 
+            return f"{status_str}{end_zone}"
+
+        rpc = None
+        pirate_zones = None
+        place = ""
+        client = None
+        shown_game = None
+        while True:
+            await asyncio.sleep(1)
+
+            # The focused client of either game, else the last one shown, else the
+            # first of the game Deimos is set to
+            pirates = [c for c in pirate_clients if c.hooked]
+            clients = selected_clients() + pirates + walker.clients
+            foreground = get_foreground_window()
+            focused = next((c for c in clients if c.window_handle == foreground), None)
+            client = focused or (client if client in clients else next(iter(clients), None))
+            sailor = client in pirates
+            game = None if client is None else game_mode.PIRATE if sailor else game_mode.WIZARD
+
+            # Each game is its own Discord application, which a connection can't change
+            if rpc is not None and game != shown_game:
+                try:
+                    await rpc.clear()
+                except Exception:
+                    pass
+                await _close_rpc(rpc)
+                rpc = None
+            if client is None:
+                continue
+            if game != shown_game:
+                shown_game, place = game, ""
+
+            # Connect / reconnect
+            if rpc is None:
+                try:
+                    rpc = AioPresence(game_mode.DISCORD_APPS[game])
+                    await rpc.connect()
+                except Exception as e:
+                    logger.debug(f"Discord RPC connection failed: {e}")
+                    await _close_rpc(rpc)
+                    rpc = None
+                    await asyncio.sleep(15)
+                    continue
+
             try:
-                in_battle = await client.in_battle()
+                zone_name = await client.zone_name()
+            except Exception:
+                client = None
+                continue
+
+            if zone_name:
+                place = await (pirate_place if sailor else wizard_place)(zone_name)
+
+            try:
+                in_battle = await (client.in_combat() if sailor else client.in_battle())
+                sailing = sailor and await client.is_on_ship()
             except Exception:
                 client = None
                 continue
 
             if in_battle:
-                task_str = "Fighting "
+                task_str = "Fighting In"
+
+            elif sailing:
+                task_str = "Sailing in"
+
+            elif sailor:
+                task_str = "Questing In" if "questing" in pirate_tasks else "In"
 
             elif questing_status:
-                task_str = "Questing "
+                task_str = "Questing In"
 
             elif sigil_status:
-                task_str = "Farming "
+                task_str = "Farming In"
 
             else:
-                task_str = ""
+                task_str = "In"
 
             # Assign if a client is currently selected or not
-            if not any([c.is_foreground for c in walker.clients]):
+            if client.window_handle != foreground:
                 details_pane = "Idle"
 
             else:
@@ -4099,7 +5135,7 @@ async def main():
             try:
                 # Update the discord RPC status
                 await rpc.update(
-                    state=f"{task_str}In {status_str}{end_zone}", details=details_pane
+                    state=f"{task_str} {place}", details=details_pane
                 )
 
             except Exception:
@@ -4135,7 +5171,30 @@ async def main():
 
     async def drop_logging_loop():
         # Auto potion usage on a per client basis.
-        await asyncio.gather(*[logging_loop(p) for p in walker.clients])
+        await asyncio.gather(
+            pirate_drop_logging(), *[logging_loop(p) for p in walker.clients]
+        )
+
+    async def pirate_drop_logging():
+        seen = {}
+        while True:
+            await asyncio.sleep(1)
+            for pc in [c for c in pirate_clients if c.hooked]:
+                try:
+                    chat = await pc.chat_text()
+                except PirateMemoryError:
+                    continue
+                if chat is None:
+                    continue
+                drops = "\n".join(pirate_drops(chat))
+                if pc in seen:
+                    for drop in filter(None, find_new_stuff(seen[pc], drops).split("\n")):
+                        logger.debug(f"{pc.title} New Drop: {drop}")
+                seen[pc] = drops
+
+    def _pirate_window_layout(pc):
+        nick = launched_account_map.get(pc.window_handle)
+        return wizlaunch.get_window_config(nick) if nick else None
 
     async def client_resizing_loop():
         # Arms freeform window resizing (sizing border + crisp backbuffer forcing +
@@ -4144,9 +5203,14 @@ async def main():
         try:
             while True:
                 try:
-                    await client_resizing_manager.tick(walker.clients, client_resizing)
+                    ready_clients = [c for c in walker.clients
+                                     if c.window_handle not in _hooking_in_progress]
+                    await client_resizing_manager.tick(ready_clients, client_resizing)
                 except Exception as e:
                     logger.opt(exception=e).debug("client_resizing tick error")
+                await pirate_resizing_manager.tick(
+                    [c for c in pirate_clients if c.hooked],
+                    client_resizing, _pirate_window_layout)
                 await asyncio.sleep(0.3)
         finally:
             try:
@@ -4170,13 +5234,14 @@ async def main():
     async def ban_watcher():
         known_ban = False
         try:
-            rkey = winreg.OpenKeyEx(
-                winreg.HKEY_CURRENT_USER,
-                r"SOFTWARE\Slackaduts\Deimos",
-                access=winreg.KEY_READ,
-            )
-            a = winreg.QueryValueEx(rkey, "badboy")[0]
-            known_ban = a != 0
+            if sys.platform == "win32":
+                rkey = winreg.OpenKeyEx(
+                    winreg.HKEY_CURRENT_USER,
+                    r"SOFTWARE\Slackaduts\Deimos",
+                    access=winreg.KEY_READ,
+                )
+                a = winreg.QueryValueEx(rkey, "badboy")[0]
+                known_ban = a != 0
         except:
             pass
 
@@ -4187,12 +5252,13 @@ async def main():
             while ban_task.is_alive():
                 await asyncio.sleep(1)
         try:
-            rkey = winreg.CreateKeyEx(
-                winreg.HKEY_CURRENT_USER,
-                r"SOFTWARE\Slackaduts\Deimos",
-                access=winreg.KEY_ALL_ACCESS,
-            )
-            winreg.SetValueEx(rkey, "badboy", 0, winreg.REG_DWORD, 1)
+            if sys.platform == "win32":
+                rkey = winreg.CreateKeyEx(
+                    winreg.HKEY_CURRENT_USER,
+                    r"SOFTWARE\Slackaduts\Deimos",
+                    access=winreg.KEY_ALL_ACCESS,
+                )
+                winreg.SetValueEx(rkey, "badboy", 0, winreg.REG_DWORD, 1)
         except:
             pass
         cMessageBox(
@@ -4205,16 +5271,18 @@ async def main():
 
     async def hooking_logic():
         await asyncio.sleep(0.1)
-        if not get_all_wizard_handles():
-            logger.debug("Waiting for a Wizard101 client to be opened...")
-            while not get_all_wizard_handles():
+        if not (get_all_wizard_handles() or get_all_pirate_handles()):
+            logger.debug("Waiting for a Wizard101 or Pirate101 client to be opened...")
+            while not (get_all_wizard_handles() or get_all_pirate_handles()):
                 await asyncio.sleep(1)
-        override_wiz_install_using_handle()
+        if get_all_wizard_handles():
+            override_wiz_install_using_handle()
         logger.debug(
-            "Wizard101 client(s) detected. Hook clients from the Launcher tab."
+            "Game client(s) detected. Hook clients from the Launcher tab."
         )
 
-    await hooking_logic()
+    if not await wait_for_client_or_close(hooking_logic(), gui_task):
+        return
     logger.debug("Ready. Hook clients from the Launcher tab.")
     global client_speeds
     client_speeds = {}
@@ -4349,6 +5417,9 @@ async def main():
         all_tasks["gui"] = gui_task
 
         while True:
+            if gui_task.done():
+                await gui_task
+                break
             pending = [t for t in all_tasks.values() if t is not None and not t.done()]
             if not pending:
                 break
@@ -4375,7 +5446,7 @@ async def main():
                 break
 
     finally:
-        for task in all_tasks.values():
+        for task in [*all_tasks.values(), *pirate_tasks.values()]:
             if task is not None and not task.cancelled():
                 task.cancel()
         # Also cancel any active toggle tasks
@@ -4391,12 +5462,25 @@ async def main():
             if task is not None and not task.cancelled():
                 task.cancel()
 
-        await tool_finish()
-        # Signal GUI thread that unhooking is done so it can exit cleanly
+        await asyncio.gather(
+            *(t for t in [*all_tasks.values(), *pirate_tasks.values()] if t is not None),
+            *(t for t in [combat_task, dialogue_task, sigil_task, questing_task,
+                         speed_task, auto_pet_task, bot_task] if t is not None),
+            return_exceptions=True,
+        )
+
+
+@logger.catch()
+async def run_backend():
+    try:
+        await main()
+    except deimosgui.ToolClosedException:
+        logger.info("Tool close triggered by user.")
+    finally:
         try:
+            await tool_finish()
+        finally:
             gui_send_queue.put(deimosgui.GUICommand(deimosgui.GUICommandType.Close))
-        except Exception:
-            pass
 
 
 def bool_to_string(input: bool):
@@ -4409,7 +5493,10 @@ def bool_to_string(input: bool):
 
 if __name__ == "__main__":
     current_log = logger.add(
-        f"logs/{tool_name} - {generate_timestamp()}.log",
+        # Absolute, under the per-user data dir: a relative "logs/" resolves
+        # against the cwd, which is read-only in a packaged build (Nix store,
+        # mounted AppImage) and aborts startup.
+        app_dirs.data_dir() / "logs" / f"{tool_name} - {generate_timestamp()}.log",
         encoding="utf-8",
         enqueue=True,
         backtrace=True,
@@ -4420,7 +5507,7 @@ if __name__ == "__main__":
     recv_queue = queue.Queue()
 
     # Run async backend in a background thread so the GUI can run on the main thread (required by Qt)
-    backend_thread = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
+    backend_thread = threading.Thread(target=lambda: asyncio.run(run_backend()), daemon=True)
     backend_thread.start()
 
     # Run GUI on the main thread (swap queue order: sending from window = receiving from backend)
@@ -4438,4 +5525,5 @@ if __name__ == "__main__":
         settings=settings,
     )
 
+    backend_thread.join()
     logger.remove(current_log)

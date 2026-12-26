@@ -41,6 +41,32 @@ class MemoryObject(MemoryReader):
         base_address = await self.read_base_address()
         await self.write_typed(base_address + offset, value, data_type)
 
+    # ── member-name offset resolution (type-dump backed) ──────────────
+    # WIZ_TYPE is the KI class name (e.g. "SpellRank"); subclasses set it so the
+    # offset for a member comes from the current client's own reflection dump
+    # instead of a hardcoded literal. See wizwalker.memory.type_dump.
+    WIZ_TYPE: str = None
+
+    def _member_offset(self, member: str) -> int:
+        from .type_dump import get_type_dump
+
+        if self.WIZ_TYPE is None:
+            raise ValueError(
+                f"{type(self).__name__} has no WIZ_TYPE set for member-name "
+                f"offset resolution"
+            )
+        cached = self._offset_lookup_cache.get((self.WIZ_TYPE, member))
+        if cached is None:
+            cached = get_type_dump().offset(self.WIZ_TYPE, member)
+            self._offset_lookup_cache[(self.WIZ_TYPE, member)] = cached
+        return cached
+
+    async def read_value_from_member(self, member: str, data_type: Primitive) -> Any:
+        return await self.read_value_from_offset(self._member_offset(member), data_type)
+
+    async def write_value_to_member(self, member: str, value: Any, data_type: Primitive):
+        await self.write_value_to_offset(self._member_offset(member), value, data_type)
+
     async def pattern_scan_offset(
             self,
             pattern: bytes,
@@ -148,19 +174,21 @@ class MemoryObject(MemoryReader):
         await self.write_wide_string(base_address + offset, string, encoding)
 
     async def read_string(self, address: int, encoding: str = "utf-8") -> str:
-        string_len = await self.read_typed(address + 16, Primitive.int32)
+        header = await self.read_bytes(address, 20)
+        string_len = struct.unpack_from("<i", header, 16)[0]
 
         if not 1 <= string_len <= MAX_STRING:
             return ""
 
         # strings larger than 16 bytes are pointers
         if string_len >= 16:
-            string_address = await self.read_typed(address, Primitive.int64)
+            string_address = struct.unpack_from("<q", header)[0]
+            string_bytes = await self.read_bytes(string_address, string_len)
         else:
-            string_address = address
+            string_bytes = header[:string_len]
 
         try:
-            return (await self.read_bytes(string_address, string_len)).decode(encoding)
+            return string_bytes.decode(encoding)
         except UnicodeDecodeError:
             return ""
 
@@ -262,8 +290,10 @@ class MemoryObject(MemoryReader):
     async def read_shared_vector(
         self, offset: int, *, max_size: int = 1000
     ) -> List[int]:
-        start_address = await self.read_value_from_offset(offset, Primitive.int64)
-        end_address = await self.read_value_from_offset(offset + 8, Primitive.int64)
+        base_address = await self.read_base_address()
+        start_address, end_address = struct.unpack(
+            "<qq", await self.read_bytes(base_address + offset, 16)
+        )
         size = end_address - start_address
 
         element_number = size // 16
@@ -454,8 +484,43 @@ class PropertyClass(MemoryObject):
         except (MemoryReadError, UnicodeDecodeError):
             return ""
 
+    async def dynamic_member_offset(self, *members: str) -> int:
+        """Offset of the first of ``members`` the object's *runtime* class has.
+
+        ``_member_offset`` scopes lookups to the static ``WIZ_TYPE``, which is
+        wrong for readers that hang off a base class (``Window``) but address
+        members only a derived class declares. The runtime class name comes off
+        the vtable, so scope the lookup to that instead.
+        """
+        from .type_dump import TypeDumpError, get_type_dump
+
+        type_name = await self.maybe_read_type_name()
+        key = (type_name, members)
+        if key not in self._offset_lookup_cache:
+            offsets = {}
+            if type_name:
+                try:
+                    offsets = get_type_dump().offsets(type_name)
+                except TypeDumpError:
+                    pass
+            self._offset_lookup_cache[key] = next(
+                (offsets[m] for m in members if m in offsets), None
+            )
+
+        offset = self._offset_lookup_cache[key]
+        if offset is None:
+            raise TypeDumpError(
+                f"runtime class {type_name!r} declares none of {members}"
+            )
+        return offset
+
     async def read_type_name(self) -> str:
         vtable = await self.read_value_from_offset(0, Primitive.int64)
+        # Objects/slots can be reused, so always read their current vtable. Only
+        # the class metadata behind it is immutable for this client lifetime.
+        cache = self.hook_handler._type_name_cache
+        if vtable in cache:
+            return cache[vtable]
         # first function
         get_class_name = await self.read_typed(vtable, Primitive.int64)
         # sometimes is a function with a jmp, sometimes just a body pointer
@@ -479,4 +544,7 @@ class PropertyClass(MemoryObject):
 
         # some of the class names can be quite long
         # i.e ClientShadowCreatureLevelTransitionCinematicAction
-        return await self.read_null_terminated_string(type_name_addr, 60)
+        name = await self.read_null_terminated_string(type_name_addr, 60)
+        if name:
+            cache[vtable] = name
+        return name

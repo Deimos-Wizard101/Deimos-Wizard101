@@ -15,18 +15,19 @@ class SpellData(DynamicMemoryObject):
         m_enchantment at +0x4C (76) -- uint32, enchantment spell ID (0 = none)
         m_quantity    at +0x50 (80) -- uint32, number of copies (default 1)
     """
+    WIZ_TYPE = "SpellData"
 
     async def template_id(self) -> int:
         """The spell template ID."""
-        return await self.read_value_from_offset(72, Primitive.uint32)
+        return await self.read_value_from_member("m_templateID", Primitive.uint32)
 
     async def enchantment(self) -> int:
         """The enchantment spell ID (0 = no enchantment)."""
-        return await self.read_value_from_offset(76, Primitive.uint32)
+        return await self.read_value_from_member("m_enchantment", Primitive.uint32)
 
     async def quantity(self) -> int:
         """Number of copies of this spell in the deck."""
-        return await self.read_value_from_offset(80, Primitive.uint32)
+        return await self.read_value_from_member("m_quantity", Primitive.uint32)
 
 
 class ClientDeckBehavior(DynamicBehaviorInstance):
@@ -47,6 +48,7 @@ class ClientDeckBehavior(DynamicBehaviorInstance):
                                       +0xB0: capacity (size_t, >= 16 means heap-allocated)
         m_archmasterySchool        at +0xB8 (184) -- uint32
     """
+    WIZ_TYPE = "ClientDeckBehavior"
 
     async def spell_list(self) -> List[SpellData]:
         """Read m_spellList -- all spells in the deck configuration."""
@@ -58,7 +60,7 @@ class ClientDeckBehavior(DynamicBehaviorInstance):
 
     async def archmastery_school(self) -> int:
         """Read m_archmasterySchool."""
-        return await self.read_value_from_offset(184, Primitive.uint32)  # 0xB8
+        return await self.read_value_from_member("m_archmasterySchool", Primitive.uint32)  # 0xB8
 
     async def exclusion_list(self) -> List[Tuple[int, int]]:
         """Read m_serializedExclusionList and parse the binary format.
@@ -86,7 +88,7 @@ class ClientDeckBehavior(DynamicBehaviorInstance):
         capacity = await self.read_value_from_offset(0xB0, Primitive.uint64)
         if capacity >= 16:
             # Heap-allocated: read pointer at +0x98
-            data_ptr = await self.read_value_from_offset(0x98, Primitive.uint64)
+            data_ptr = await self.read_value_from_member("m_serializedExclusionList", Primitive.uint64)
             raw = self.hook_handler.process.read_bytes(data_ptr, str_len)
         else:
             # SSO inline buffer at +0x98

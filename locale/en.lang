@@ -22,6 +22,9 @@ console=Console
 # Toggles
 toggles=Toggles
 speedhack=Speedhack
+combat_speedup=Combat/Ship Speedup
+auto_chest=Auto Chest
+auto_wisps=Auto Wisps
 combat_toggle=Combat
 dialogue=Dialogue
 sigil=Sigil
@@ -245,11 +248,16 @@ settings_save=Save
 settings_cancel=Cancel
 
 setting_speed_multiplier=Speed Multiplier
+setting_combat_speedup=Combat/Ship Speedup
+setting_use_wounded_companions=Use Wounded Companions
+setting_pick_companions=Pick Best Companions for Each Fight
+setting_pick_powers=Order Powers for Each Fight
 setting_use_potions=Use Potions
 setting_buy_potions=Buy Potions
 setting_rich_presence=Rich Presence
 setting_drop_logging=Drop Logging
 setting_use_anti_afk=Anti-AFK
+setting_auto_puzzle_ahmarra=Auto Puzzle (Ahmarra)
 setting_bg_color=Background
 setting_alt_bg=Input Background
 setting_text_color=Text Color
@@ -271,6 +279,7 @@ setting_hitter_client=Hitter Client
 setting_ignore_pet_level_up=Ignore Pet Level Up
 setting_only_dance_game=Only Play Dance Game
 setting_client_resizing=Client Resizing
+setting_chained_teleport=Chained Teleport (multi-hop long distance TP)
 setting_remember_chosen_clients=Remember Chosen Clients
 setting_verify_patch_files=Patch Game Files On Launch
 setting_check_for_updates=Check for Updates on Startup
@@ -315,3 +324,4 @@ orientation_pry=Orientation (PRY):
 
 # Stats popup
 combat_stats=Combat Stats
+pirate_game_path=Pirate101 Path

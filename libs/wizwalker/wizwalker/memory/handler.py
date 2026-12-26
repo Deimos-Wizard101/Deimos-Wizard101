@@ -1,14 +1,48 @@
 import asyncio
+import os
 import struct
+import sys
 from typing import Any
 import warnings
 import traceback
 
 import pymem
 import pymem.exception
+import pymem.process
 from loguru import logger
 
-from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady
+
+def _build_rpc_trampoline(done_addr: int, shell_addr: int, orig_bytes: bytes, ret_addr: int) -> bytes:
+    """One-shot self-restoring trampoline for the Linux thread-hijack RPC.
+
+    Reached by a jmp planted over ``orig_bytes`` at a per-frame game call site.
+    It saves every volatile register and the flags, and if the done byte is still
+    0 it 16-aligns the stack (matching a fresh thread's entry, as CreateRemoteThread
+    gives) and calls ``shell_addr`` once, then marks done. Either way it restores
+    the registers, re-runs the hijacked ``orig_bytes`` (so the game's own work still
+    happens) and jumps back past them. Non-volatile registers are untouched and are
+    preserved across the shellcode's calls by the x64 callee convention.
+    """
+    p = lambda a: struct.pack("<Q", a)
+    guarded = (
+        b"\x55\x48\x89\xE5\x48\x83\xE4\xF0"          # push rbp; mov rbp,rsp; and rsp,-16
+        b"\x48\xB8" + p(shell_addr) + b"\xFF\xD0"    # mov rax,shell; call rax
+        b"\x48\x89\xEC\x5D"                           # mov rsp,rbp; pop rbp
+        b"\x48\xB8" + p(done_addr) + b"\xC6\x00\x01"  # mov rax,done; mov byte[rax],1
+    )
+    pre = (
+        b"\x50\x51\x52\x41\x50\x41\x51\x41\x52\x41\x53\x9C"  # push rax,rcx,rdx,r8,r9,r10,r11; pushfq
+        b"\x48\xB8" + p(done_addr) + b"\x80\x38\x00"          # mov rax,done; cmp byte[rax],0
+        b"\x75" + bytes([len(guarded)])                      # jnz +len(guarded)  (skip the call)
+    )
+    post = (
+        b"\x9D\x41\x5B\x41\x5A\x41\x59\x41\x58\x5A\x59\x58"  # popfq; pop r11,r10,r9,r8,rdx,rcx,rax
+        + orig_bytes +
+        b"\xFF\x25\x00\x00\x00\x00" + p(ret_addr)            # jmp qword[rip+0]; dq ret_addr
+    )
+    return pre + guarded + post
+
+from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady, PatternFailed
 from .hooks import (
     ChatHook,
     ChatSendHook,
@@ -25,6 +59,8 @@ from .hooks import (
     AhmarraAutoPuzzleHook,
     UpdateZoneCounterHook,
     ServerMoveSnapbackHook,
+    CalescentTrackerActiveHook,
+    CalescentTrackerPositionHook,
     MemoryHook
 )
 from .memory_reader import MemoryReader, Primitive
@@ -45,25 +81,62 @@ class HookHandler(MemoryReader):
     # rounded down
     AUTOBOT_SIZE = 3900
 
+    AUTOBOT_PATTERN_TWO = (
+        rb"\x48\x89\x5C\x24.\x48\x89\x74\x24.\x48\x89\x7C\x24."
+        rb"\x55\x41\x54\x41\x55\x41\x56\x41\x57"
+        rb"\x48\x8D\xAC\x24....\x48\x81\xEC...."
+        rb"\x48\x8B\x05....\x48\x33\xC4\x48\x89\x85...."
+        rb"\x4C\x8B\xF1.......\x80......\x0F\x84...."
+    )
+    # rounded down
+    AUTOBOT_SIZE_TWO = 4100
+
     def __init__(self, process: pymem.Pymem, client):
         super().__init__(process)
 
         self.client = client
+        # Class metadata belongs to the attached process, not transient wrappers.
+        self._type_name_cache = {}
 
         self._autobot_address = None
         self._autobot_lock = None
         self._original_autobot_bytes = b""
         self._autobot_pos = 0
+        self._game_compiled_type = 0
+
+        # Linux thread-hijack RPC (start_thread): a cached writable done-flag.
+        self._rpc_done = None
+
+        # Inline value-capture hooks (a jump patched over game .text that writes a
+        # captured pointer to scratch each frame) do NOT fire under Rosetta on
+        # macOS: a cross-process write to already-translated x86 code is ignored by
+        # Rosetta's self-modifying-code detection. So those hooks are unsupported on
+        # macOS — memory reads and the pointer-redirect RPC (start_thread → camera/
+        # freecam) still work. This capability keeps the platform split BELOW
+        # wizwalker's API: callers use activate_hooks identically everywhere.
+        self._supports_inline_hooks = sys.platform != "darwin"
+        self._warned_no_inline_hooks = False
 
         # TODO: Is this signature correct?
         self._active_hooks: dict[type, MemoryHook] = {}
         self._base_addrs = {}
 
+        # When a list, macOS `write_code` calls append (addr, bytes) here instead of
+        # issuing an RPC, so a burst of hook installs (activate_hooks) is applied in a
+        # single guest W^X RPC on flush instead of one round trip per site.
+        self._code_write_batch = None
+
         self._hook_cache = {}
         self._dance_moves_transtable = str.maketrans("abcd", "WDSA")
 
     async def _get_open_autobot_address(self, size: int) -> int:
-        if self._autobot_pos + size > self.AUTOBOT_SIZE:
+        if self._game_compiled_type == 1:
+            autobot_size = self.AUTOBOT_SIZE
+
+        elif self._game_compiled_type == 2:
+            autobot_size = self.AUTOBOT_SIZE_TWO
+
+        if self._autobot_pos + size > autobot_size:
             raise RuntimeError("Somehow went over autobot size")
 
         addr = self._autobot_address + self._autobot_pos
@@ -75,49 +148,218 @@ class HookHandler(MemoryReader):
         return addr
 
     async def _get_autobot_address(self):
-        addr = await self.pattern_scan(
-            self.AUTOBOT_PATTERN, module="WizardGraphicalClient.exe"
-        )
+        # Detect which compilation the client is by which autobot pattern matches;
+        # each build (compiled type) lays the cave function out differently and the
+        # hooks branch on self._game_compiled_type to match.
+        addr = None
+        for compiled_type, pattern in (
+            (1, self.AUTOBOT_PATTERN),
+            (2, self.AUTOBOT_PATTERN_TWO),
+        ):
+            try:
+                addr = await self.pattern_scan(
+                    pattern, module="WizardGraphicalClient.exe"
+                )
+            except PatternFailed:
+                addr = None
+            if addr is not None:
+                self._game_compiled_type = compiled_type
+                break
+
+        # A prior session that exited uncleanly (SIGKILL/crash) can leave the
+        # autobot zeroed, so no in-memory pattern matches. The region is real .text
+        # present in the module on disk, so recover it from there and carry on — no
+        # client restart needed. Linux only; Windows keeps its original behavior.
+        if addr is None and sys.platform != "win32":
+            addr = await self._heal_autobot_from_disk()
+
         if addr is None:
             raise RuntimeError("Pattern scan failed for autobot pattern")
 
         self._autobot_address = addr
+
+    def _autobot_from_disk(self):
+        """``(rva, pristine_bytes)`` for the autobot in the on-disk module, or None.
+
+        The autobot's bytes are RIP/register-relative .text with no base
+        relocations in the matched span, so the on-disk bytes equal the loaded
+        ones regardless of load base.
+        """
+        try:
+            import regex
+            import pefile
+            from wizwalker import utils
+
+            exe = utils.get_wiz_install() / "Bin" / "WizardGraphicalClient.exe"
+            data = exe.read_bytes()
+            for compiled_type, pattern, size in (
+                (1, self.AUTOBOT_PATTERN, self.AUTOBOT_SIZE),
+                (2, self.AUTOBOT_PATTERN_TWO, self.AUTOBOT_SIZE_TWO),
+            ):
+                match = regex.search(pattern, data, regex.DOTALL)
+                if match is not None:
+                    self._game_compiled_type = compiled_type
+                    file_off = match.start()
+                    rva = pefile.PE(str(exe), fast_load=True).get_rva_from_offset(file_off)
+                    return rva, data[file_off:file_off + size]
+            return None
+        except Exception as exc:
+            logger.opt(exception=exc).debug("Autobot disk lookup failed")
+            return None
+
+    async def _heal_autobot_from_disk(self):
+        """Rewrite a zeroed/corrupt autobot from the on-disk module, returning its
+        address, or None if the module or pattern can't be resolved."""
+        found = self._autobot_from_disk()
+        if found is None:
+            return None
+        rva, pristine = found
+        module = pymem.process.module_from_name(
+            self.process.process_handle, "WizardGraphicalClient.exe"
+        )
+        if module is None:
+            return None
+        addr = module.lpBaseOfDll + rva
+        logger.warning(
+            "Autobot not found in memory; restoring it from the on-disk module "
+            "(a previous session likely exited without cleaning up). Recovering in place."
+        )
+        await self.write_bytes(addr, pristine)
+        return addr
 
     # noinspection PyTypeChecker
     async def _prepare_autobot(self):
         if self._autobot_address is None:
             await self._get_autobot_address()
 
-            # we only need to write back the pattern
+            # Save the whole region we are about to zero, not just the pattern:
+            # the autobot spans real code (only a fraction of the size is padding),
+            # so a pattern-length restore leaves the rest zeroed and corrupts the
+            # target's .text once unhooked. Restoring the full span returns the
+            # client to a pristine state after close(). The size depends on which
+            # build (compiled type) the autobot function came from.
+            autobot_size = (
+                self.AUTOBOT_SIZE if self._game_compiled_type == 1
+                else self.AUTOBOT_SIZE_TWO
+            )
             self._original_autobot_bytes = await self.read_bytes(
-                self._autobot_address, len(self.AUTOBOT_PATTERN)
+                self._autobot_address, autobot_size
             )
             logger.debug(
                 f"Got original bytes {self._original_autobot_bytes} from autobot"
             )
-            await self.write_bytes(self._autobot_address, b"\x00" * self.AUTOBOT_SIZE)
+            await self.write_bytes(self._autobot_address, b"\x00" * autobot_size)
 
     async def _rewrite_autobot(self):
         if self._autobot_address is not None:
+            autobot_size = (
+                self.AUTOBOT_SIZE if self._game_compiled_type == 1
+                else self.AUTOBOT_SIZE_TWO
+            )
             compare_bytes = await self.read_bytes(
-                self._autobot_address, len(self.AUTOBOT_PATTERN)
+                self._autobot_address, autobot_size
             )
             # Give some time for execution point to leave hooks
             await asyncio.sleep(0.5)
 
-            # Only write if the pattern isn't there
+            # Only write if the original isn't already back in place
             if compare_bytes != self._original_autobot_bytes:
                 logger.debug(
                     f"Rewriting bytes {self._original_autobot_bytes} to autobot"
                 )
-                await self.write_bytes(
-                    self._autobot_address, self._original_autobot_bytes
+                await self.replace_instructions(
+                    [(self._autobot_address, self._original_autobot_bytes)]
                 )
 
     async def _allocate_autobot_bytes(self, size: int) -> int:
         address = await self._get_open_autobot_address(size)
 
         return address
+
+    # Reserve the tail of the autobot as reusable scratch for the RPC trampoline +
+    # shellcode, so repeated calls don't bump-exhaust the autobot.
+    RPC_SCRATCH = 512
+
+    async def start_thread(self, address: int):
+        """Run the shellcode at ``address`` once in the target.
+
+        On Windows this is CreateRemoteThread (the base implementation). Linux has
+        no such call, so execute via a one-shot thread hijack: copy the shellcode
+        into executable memory (the autobot, since ``allocate`` hands out writable,
+        non-executable data memory on Linux), plant a self-restoring trampoline at a
+        per-frame game call site that runs it once, wait for it, and restore. Same
+        signature, so callers (e.g. camera freecam) are unchanged.
+        """
+        if sys.platform == "win32":
+            return await super().start_thread(address)
+
+        size = self.process.allocation_size(address)
+        if size is None:
+            raise RuntimeError(
+                "start_thread on Linux needs the shellcode length; allocate it via "
+                "process.allocate so its size is tracked"
+            )
+        shellcode = await self.read_bytes(address, size)
+
+        # Linux one-shot RPC via thread-hijack. Default: zhol's native
+        # rpc_via_hijack (the mechanism lives in the library now, drop-safe and
+        # reusable; validated against a live client). Set DEIMOS_ZHOL_RPC=0 to fall
+        # back to the in-Python path below.
+        if os.environ.get("DEIMOS_ZHOL_RPC", "1") != "0":
+            # zhol executes the shellcode + trampoline from a code cave (the done
+            # byte stays in its writable data cave). Hand it the autobot's reserved
+            # RPC scratch as that code cave: executable .text, within rel32 of the
+            # hijack site, and large enough — Wizard101's own .text padding isn't.
+            await self._check_for_autobot()
+            scratch = self._autobot_address + self.AUTOBOT_SIZE - self.RPC_SCRATCH
+            self.process.process_handle.register_cave(scratch, self.RPC_SCRATCH)
+            mua = await self.client._get_movement_update_address()
+            ran = await self.run_in_executor(
+                self.process.process_handle.rpc_via_hijack,
+                mua, shellcode, 10, 0, 2000,
+            )
+            if not ran:
+                logger.warning(
+                    "start_thread (zhol rpc_via_hijack): shellcode did not run within timeout"
+                )
+            return
+
+        await self._check_for_autobot()
+        scratch = self._autobot_address + self.AUTOBOT_SIZE - self.RPC_SCRATCH
+        if scratch < self._autobot_address + self._autobot_pos:
+            raise RuntimeError("autobot too full for RPC scratch")
+        shell_addr = scratch
+        tramp_addr = (shell_addr + len(shellcode) + 15) & ~15
+
+        if self._rpc_done is None:
+            self._rpc_done = self.process.allocate(8)
+        done = self._rpc_done
+
+        # Hijack the per-frame movement-update call site (always present, main
+        # thread, clean stack). Whatever is there now (possibly NOPed by a freecam
+        # movement patch) is captured and re-run by the trampoline, then restored.
+        mua = await self.client._get_movement_update_address()
+        orig = await self.read_bytes(mua, 10)
+        tramp = _build_rpc_trampoline(done, shell_addr, orig, mua + 10)
+        if (tramp_addr - shell_addr) + len(tramp) > self.RPC_SCRATCH:
+            raise RuntimeError("RPC shellcode + trampoline exceed scratch")
+
+        await self.write_bytes(done, b"\x00" * 8)
+        await self.write_bytes(shell_addr, shellcode)
+        await self.write_bytes(tramp_addr, tramp)
+
+        rel = tramp_addr - (mua + 5)
+        hijack = b"\xE9" + struct.pack("<i", rel) + b"\x90" * 5
+        try:
+            await self.replace_instructions([(mua, hijack)])
+            for _ in range(400):  # up to ~2s at 5 ms
+                await asyncio.sleep(0.005)
+                if (await self.read_bytes(done, 1))[0] == 1:
+                    break
+            else:
+                logger.warning("start_thread: shellcode did not run within timeout")
+        finally:
+            await self.replace_instructions([(mua, orig)])
 
     async def close(self):
         for hook in self._active_hooks.values():
@@ -179,7 +421,87 @@ class HookHandler(MemoryReader):
             # TODO: replace error
             raise TimeoutError("Hook value took too long")
 
+    async def _flush_code_batch(self):
+        """Apply all deferred macOS code writes in one RPC and close the batch."""
+        batch = self._code_write_batch
+        self._code_write_batch = None
+        if batch:
+            await self.run_in_executor(
+                self.process.process_handle.write_code_batch, batch
+            )
+
     # TODO: make this faster
+    async def check_hooks(self) -> dict:
+        """Scan every hook's byte pattern WITHOUT injecting and report what resolves.
+
+        After a client patch this names exactly which hooks need a new signature,
+        instead of leaving breakage to be discovered as silent wrong behavior.
+        Returns ``{HookName: "ok" | "NOT FOUND" | "AMBIGUOUS (n)" | "ERROR: ..."}``.
+        """
+        from wizwalker import PatternFailed, PatternMultipleResults
+        from . import hooks as _hooks
+
+        def _all_hook_classes(cls):
+            for sub in cls.__subclasses__():
+                yield sub
+                yield from _all_hook_classes(sub)
+
+        report: dict[str, str] = {}
+        seen = set()
+        for hook_cls in _all_hook_classes(_hooks.SimpleHook):
+            if hook_cls in seen:
+                continue
+            seen.add(hook_cls)
+            pattern = getattr(hook_cls, "pattern", None)
+            if not pattern:
+                continue
+            module = getattr(hook_cls, "module", "WizardGraphicalClient.exe")
+            try:
+                matches = await self.pattern_scan(
+                    pattern, module=module, return_multiple=True
+                )
+                n = len(matches)
+                report[hook_cls.__name__] = (
+                    "ok" if n == 1 else ("NOT FOUND" if n == 0 else f"AMBIGUOUS ({n})")
+                )
+            except (PatternFailed, PatternMultipleResults):
+                report[hook_cls.__name__] = "NOT FOUND"
+            except Exception as exc:  # pragma: no cover - diagnostic only
+                report[hook_cls.__name__] = f"ERROR: {exc!r}"
+
+        broken = sorted(k for k, v in report.items() if v != "ok")
+        logger.info(
+            f"[hook check] {len(report) - len(broken)}/{len(report)} hook patterns "
+            f"resolve; broken: {broken or 'none'}"
+        )
+        for name in sorted(report):
+            logger.info(f"[hook check]   {name}: {report[name]}")
+        return report
+
+    async def _wait_for_macos_ready(self, timeout=None):
+        async def wait():
+            readers = (
+                self.read_current_client_base,
+                self.read_current_player_base,
+                self.read_current_player_stat_base,
+                self.read_current_root_window_base,
+                self.read_current_render_context_base,
+            )
+            while True:
+                try:
+                    ready = True
+                    for reader in readers:
+                        if not await reader():
+                            ready = False
+                            break
+                    if ready:
+                        return
+                except HookNotReady:
+                    pass
+                await asyncio.sleep(0.1)
+
+        await asyncio.wait_for(wait(), timeout)
+
     async def activate_all_hooks(
         self, *, wait_for_ready: bool = True, timeout: float = None
     ):
@@ -190,18 +512,108 @@ class HookHandler(MemoryReader):
             wait_for_ready: Wait for hook values to be written
             timeout: How long to wait for hook values to be written (None for no timeout)
         """
-        await self.activate_player_hook(wait_for_ready=False)
-        # quest hook is not written if the quest arrow is off
-        await self.activate_quest_hook()
-        await self.activate_player_stat_hook(wait_for_ready=False)
-        await self.activate_client_hook(wait_for_ready=False)
-        await self.activate_root_window_hook(wait_for_ready=False)
-        await self.activate_render_context_hook(wait_for_ready=False)
-        await self.activate_movement_teleport_hook(wait_for_ready=False)
-        await self.activate_drops_toggle_hook(wait_for_ready=False)
-        await self.activate_auto_puzzle_hook(wait_for_ready=False)
-        await self.activate_update_zone_counter_hook(wait_for_ready=False)
-        await self.activate_server_move_snapback_hook(wait_for_ready=False)
+        # macOS/Rosetta: player/client/stat reads come from the hook-free camera
+        # chain and teleport from a direct position write, so those hooks aren't
+        # installed here. Every other hook DOES work on macOS — its .text writes go
+        # through zhol's guest W^X `write_code` into a rel32-near cave — so install
+        # them for full feature parity: root-window and render-context (which have no
+        # camera-free path and are needed by the GUI's window-tree reads, e.g.
+        # is_free/freecam), drops / auto-puzzle / snapback, and the quest arrow.
+        # Event hooks can stay empty until their event; readiness only depends
+        # on the player/client and per-frame UI pointers.
+        if sys.platform == "darwin":
+            # Batch every hook's jump write into one guest W^X RPC. Each install is
+            # otherwise its own RPC that waits ~seconds for the backgrounded game to
+            # tick (attach took ~20s+); batched it is a single round trip. The caves
+            # are still written immediately (plain writes to fresh pages); only the
+            # .text jumps are deferred and applied together on flush.
+            self._code_write_batch = []
+            try:
+                await self.activate_quest_hook()
+                await self.activate_root_window_hook(wait_for_ready=False)
+                await self.activate_render_context_hook(wait_for_ready=False)
+                await self.activate_drops_toggle_hook(wait_for_ready=False)
+                await self.activate_auto_puzzle_hook(wait_for_ready=False)
+                await self.activate_update_zone_counter_hook(wait_for_ready=False)
+                await self.activate_server_move_snapback_hook(wait_for_ready=False)
+            finally:
+                await self._flush_code_batch()
+            if wait_for_ready:
+                await self._wait_for_macos_ready(timeout)
+            return
+
+        # Resolve the autobot (code cave) up front. Its scan also detects which
+        # build the client is (self._game_compiled_type), and the pattern-branching
+        # hooks below read that at construction time — so it must be set before any
+        # hook is built. Doing it here (rather than lazily on the first hook's
+        # allocation) also makes a missing cave surface as its own root cause
+        # instead of five cascading "essential hook failed" errors.
+        await self._prepare_autobot()
+
+        # Resilient activation: when the client is patched a hook's byte pattern
+        # can stop resolving, but that must not abort the hooks that still work.
+        # Activate each independently and collect failures with their exceptions.
+        # wizwalker's own logger is disabled by consumers (logger.disable), so a
+        # failure here would otherwise be invisible until a later read raised a
+        # cryptic "<hook> is not active" — instead, the ESSENTIAL base-pointer
+        # hooks (the ones every read depends on) raise an aggregated, detailed
+        # error the caller can surface, while the optional feature/event hooks
+        # (teleport, drops, snapback, the dance/calescent helpers) stay non-fatal.
+        from wizwalker import WizWalkerMemoryError
+
+        activators = [
+            ("PlayerHook", lambda: self.activate_player_hook(wait_for_ready=False)),
+            ("QuestHook", lambda: self.activate_quest_hook()),
+            ("PlayerStatHook", lambda: self.activate_player_stat_hook(wait_for_ready=False)),
+            ("ClientHook", lambda: self.activate_client_hook(wait_for_ready=False)),
+            ("RootWindowHook", lambda: self.activate_root_window_hook(wait_for_ready=False)),
+            ("RenderContextHook", lambda: self.activate_render_context_hook(wait_for_ready=False)),
+            ("MovementTeleportHook", lambda: self.activate_movement_teleport_hook(wait_for_ready=False)),
+            ("DropsToggleHook", lambda: self.activate_drops_toggle_hook(wait_for_ready=False)),
+            ("AhmarraAutoPuzzleHook", lambda: self.activate_auto_puzzle_hook(wait_for_ready=False)),
+            ("UpdateZoneCounterHook", lambda: self.activate_update_zone_counter_hook(wait_for_ready=False)),
+            ("ServerMoveSnapbackHook", lambda: self.activate_server_move_snapback_hook(wait_for_ready=False)),
+            ("CalescentTrackerActiveHook", lambda: self.activate_calescent_tracker_active_hook(wait_for_ready=False)),
+            ("CalescentTrackerPositionHook", lambda: self.activate_calescent_tracker_position_hook(wait_for_ready=False)),
+        ]
+        # These feed _base_addrs values that reads/_init depend on — a client
+        # missing any of them is unusable, so their failure is fatal (and loud).
+        essential = {
+            "PlayerHook",
+            "PlayerStatHook",
+            "ClientHook",
+            "RootWindowHook",
+            "RenderContextHook",
+        }
+        failures: dict[str, Exception] = {}
+        for name, activate in activators:
+            try:
+                await activate()
+            except HookAlreadyActivated:
+                pass
+            except Exception as exc:  # keep going; one bad hook must not kill the rest
+                failures[name] = exc
+                logger.exception(f"[hook] {name}: failed to activate")
+
+        def _detail(names):
+            return "; ".join(
+                f"{n}: {type(failures[n]).__name__}: {failures[n]}" for n in names
+            )
+
+        essential_failed = [n for n in failures if n in essential]
+        feature_failed = [n for n in failures if n not in essential]
+        if feature_failed:
+            logger.error(
+                f"[hook] optional hooks did not activate (client likely patched): "
+                f"{_detail(feature_failed)}"
+            )
+        if essential_failed:
+            raise WizWalkerMemoryError(
+                f"essential hooks failed to activate "
+                f"({len(essential_failed)}/{len(essential)}): {_detail(essential_failed)}. "
+                f"The client is likely patched; these base-pointer hooks need new "
+                f"signatures for this build."
+            )
 
         if wait_for_ready:
             wait_tasks = []
@@ -212,7 +624,9 @@ class HookHandler(MemoryReader):
                 "current_root_window",
                 "current_render_context",
             ]:
-                value = self._base_addrs[atter_name]
+                value = self._base_addrs.get(atter_name)
+                if value is None:
+                    continue  # hook didn't activate (reported above); don't crash
                 wait_tasks.append(
                     asyncio.create_task(self._wait_for_value(value, timeout))
                 )
@@ -262,6 +676,17 @@ class HookHandler(MemoryReader):
         Returns:
             The player base address
         """
+        if not self._supports_inline_hooks:
+            # PlayerHook captures the local player's ActorBody (it reads [rax+0x58],
+            # the body position field). That body is current_client.actor_body()
+            # (AnimationBehavior +0x70) — resolvable hook-free.
+            from .memory_objects import DynamicClientObject
+
+            cc = await self._macos_current_client_base()
+            body = await DynamicClientObject(self, cc).actor_body()
+            if body is None:
+                raise HookNotReady("Player")
+            return await body.read_base_address()
         return await self._read_hook_base_addr("player_struct", "Player")
 
     async def activate_quest_hook(
@@ -352,6 +777,17 @@ class HookHandler(MemoryReader):
         Returns:
             The player stat base address
         """
+        if not self._supports_inline_hooks:
+            # PlayerStatHook captures current_client.game_stats; resolve it from the
+            # hook-free current client (offset 560) instead of the inline hook.
+            cc = await self._macos_current_client_base()
+            try:
+                addr = await self.read_typed(cc + 560, Primitive.int64)
+            except pymem.exception.MemoryReadError:
+                raise HookNotReady("Player stat")
+            if not addr:
+                raise HookNotReady("Player stat")
+            return addr
         return await self._read_hook_base_addr("player_stat_struct", "Player stat")
 
     async def activate_client_hook(
@@ -390,6 +826,33 @@ class HookHandler(MemoryReader):
 
         del self._base_addrs["current_client"]
 
+    async def _macos_current_client_base(self) -> int:
+        """Resolve the current client object without an inline hook (macOS/Rosetta).
+
+        Inline value-capture hooks never fire under Rosetta, but the game's camera
+        resolution is static and works. The elastic camera is attached to the local
+        player's client object (``attached_client_object``, offset 264) — the exact
+        pointer ClientHook captures on Linux/Windows. Pure reads, so it works where
+        inline hooks can't.
+        """
+        # Reuse one CurrentGameClient so its game_client base (pattern scan) and the
+        # camera-controller offset (pattern_scan_offset_cached) are resolved once and
+        # cached per-instance — otherwise every per-tick read re-scans the module and
+        # the live view crawls. Only the cheap pointer reads run each call.
+        gc = self.__dict__.get("_macos_game_client")
+        if gc is None:
+            from .memory_objects import CurrentGameClient
+
+            gc = CurrentGameClient(self)
+            self._macos_game_client = gc
+        cam = await gc.elastic_camera_controller()
+        if cam is None:
+            raise HookNotReady("Client")
+        attached = await cam.attached_client_object()
+        if attached is None:
+            raise HookNotReady("Client")
+        return await attached.read_base_address()
+
     async def read_current_client_base(self) -> int:
         """
         Read cureent client base address
@@ -397,6 +860,8 @@ class HookHandler(MemoryReader):
         Returns:
             The current client base address
         """
+        if not self._supports_inline_hooks:
+            return await self._macos_current_client_base()
         return await self._read_hook_base_addr("current_client", "Client")
 
     async def activate_root_window_hook(
@@ -498,6 +963,72 @@ class HookHandler(MemoryReader):
         return await self._read_hook_base_addr(
             "current_render_context", "Render context"
         )
+
+    async def activate_calescent_tracker_active_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookAlreadyActivated("Calescent tracker active")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_active_hook = CalescentTrackerActiveHook(self)
+        await calescent_tracker_active_hook.hook()
+
+        self._active_hooks[CalescentTrackerActiveHook] = calescent_tracker_active_hook
+        self._base_addrs[
+            "tracker_active_bool"
+        ] = calescent_tracker_active_hook.tracker_active_bool
+
+    async def deactivate_calescent_tracker_active_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookNotActive("Calescent tracker active")
+
+        hook = self._active_hooks.pop(CalescentTrackerActiveHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_active_bool"]
+
+    async def read_calescent_tracker_active_bool(self):
+        addr = self._base_addrs.get("tracker_active_bool")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerActiveHook)
+
+        return addr
+
+    async def activate_calescent_tracker_position_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookAlreadyActivated("Calescent tracker position")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_position_hook = CalescentTrackerPositionHook(self)
+        await calescent_tracker_position_hook.hook()
+
+        self._active_hooks[CalescentTrackerPositionHook] = calescent_tracker_position_hook
+        self._base_addrs[
+            "tracker_position"
+        ] = calescent_tracker_position_hook.tracker_position
+
+    async def deactivate_calescent_tracker_position_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookNotActive("Calescent tracker position")
+
+        hook = self._active_hooks.pop(CalescentTrackerPositionHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_position"]
+
+    async def read_current_calescent_tracker_position_base(self):
+        addr = self._base_addrs.get("tracker_position")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerPositionHook)
+
+        return addr
 
     async def activate_movement_teleport_hook(
             self, *, wait_for_ready: bool = False, timeout: float = None

@@ -20,32 +20,33 @@ from wizwalker.constants import Primitive
 
 
 class GuildChatInfo(PropertyClass):
+    WIZ_TYPE = "GuildChatInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def character_gid(self) -> int:
         """Sender character GID at offset 0x48."""
-        return await self.read_value_from_offset(0x48, Primitive.uint64)
+        return await self.read_value_from_member("m_characterGID", Primitive.uint64)
 
     async def packed_name(self) -> str:
         """Packed sender name at offset 0x50."""
-        return await self.read_string_from_offset(0x50)
+        return await self.read_string_from_offset(self._member_offset("m_packedName"))
 
     async def message(self) -> str:
         """Chat message text at offset 0x70."""
-        return await self.read_string_from_offset(0x70)
+        return await self.read_string_from_offset(self._member_offset("m_message"))
 
     async def message_id(self) -> int:
         """Server-assigned message ID at offset 0x90."""
-        return await self.read_value_from_offset(0x90, Primitive.uint32)
+        return await self.read_value_from_member("m_messageID", Primitive.uint32)
 
     async def send_filter(self) -> int:
         """Send filter flags at offset 0x94."""
-        return await self.read_value_from_offset(0x94, Primitive.uint8)
+        return await self.read_value_from_member("m_sendFilter", Primitive.uint8)
 
     async def message_time(self) -> int:
         """Message timestamp (epoch seconds) at offset 0x98."""
-        return await self.read_value_from_offset(0x98, Primitive.uint32)
+        return await self.read_value_from_member("m_messageTime", Primitive.uint32)
 
 
 class DynamicGuildChatInfo(DynamicMemoryObject, GuildChatInfo):

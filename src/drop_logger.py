@@ -97,6 +97,13 @@ def filter_drops(input_list: List[str]) -> List[str]:
     return drops
 
 
+def pirate_drops(chat_text: str) -> List[str]:
+    # The items named in Pirate101's "You received: ..." chat lines.
+    text = re.sub('<br ?/?>|</p>', '\n', chat_text, flags=re.IGNORECASE)
+    text = re.sub('<[^>]*>', '', text)
+    return [drop.strip() for drop in re.findall('You received: (.+)', text)]
+
+
 def find_new_stuff(old: str, new: str) -> str:
     # CREDIT TO SIROLAF FOR THIS FUNCTION
 	found_idx = -1

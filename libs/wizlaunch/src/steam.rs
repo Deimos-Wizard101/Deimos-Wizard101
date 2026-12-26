@@ -202,9 +202,9 @@ pub fn ensure_steam_ready(timeout_secs: u64) -> Result<(), VaultError> {
     )))
 }
 
-/// Ensure `<game_path>/Bin/steam_appid.txt` contains Wizard101's App ID so the
+/// Ensure `<game_path>/Bin/steam_appid.txt` contains the game's App ID so the
 /// directly-launched client can initialize the Steamworks API. Idempotent.
-pub fn ensure_steam_appid(game_path: &str) -> Result<(), VaultError> {
+pub fn ensure_steam_appid(game_path: &str, app_id: &str) -> Result<(), VaultError> {
     let bin_dir = Path::new(game_path).join("Bin");
     if !bin_dir.is_dir() {
         return Err(VaultError::LaunchFailed(format!(
@@ -215,12 +215,12 @@ pub fn ensure_steam_appid(game_path: &str) -> Result<(), VaultError> {
 
     let appid_file = bin_dir.join("steam_appid.txt");
     let needs_write = match fs::read_to_string(&appid_file) {
-        Ok(existing) => existing.trim() != WIZARD101_APP_ID,
+        Ok(existing) => existing.trim() != app_id,
         Err(_) => true,
     };
 
     if needs_write {
-        fs::write(&appid_file, WIZARD101_APP_ID).map_err(|e| {
+        fs::write(&appid_file, app_id).map_err(|e| {
             VaultError::LaunchFailed(format!("failed to write steam_appid.txt: {e}"))
         })?;
     }

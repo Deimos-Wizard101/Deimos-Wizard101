@@ -1,6 +1,7 @@
 import os
 import queue
 import re
+import signal
 import sys
 import time
 
@@ -16,9 +17,14 @@ from PyQt6.QtCore import QTimer, Qt, QSize
 from PyQt6.QtGui import QPixmap, QIcon, QFont, QPainter
 from PyQt6.QtSvg import QSvgRenderer
 
+from src import game_mode
 from src.lang import load_lang
 from src.gui.commands import GUICommand, GUICommandType, GUIKeys, _format_binding
-from src.gui.widgets import AnimatedTabWidget, ConsoleTextEdit, PyQtSink, HighlightOverlay
+from src.gui.widgets import AnimatedTabWidget, GameSwitch, ConsoleTextEdit, PyQtSink, HighlightOverlay
+try:
+    from src.gui.widgets import _x_set_above  # X11/XWayland EWMH always-on-top (non-Windows)
+except ImportError:
+    _x_set_above = None
 from src.gui.helpers import (
     resource_path, centered_label, copy_icon_btn, copy_callback, build_shared_svgs,
     init_recent_imports,
@@ -175,21 +181,36 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
         else:
             pin_btn.setIcon(_pin_icon if _is_pinned[0] else _unpin_icon)
         pin_btn.setToolTip(tl('always_on_top') if _is_pinned[0] else tl('not_on_top'))
-        import ctypes.wintypes
-        _SetWindowPos = ctypes.windll.user32.SetWindowPos
-        _SetWindowPos.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        _SetWindowPos.restype = ctypes.wintypes.BOOL
-        hwnd = ctypes.wintypes.HWND(int(window.winId()))
-        HWND_TOPMOST = ctypes.wintypes.HWND(-1)
-        HWND_NOTOPMOST = ctypes.wintypes.HWND(-2)
-        SWP_NOMOVE = 0x0002
-        SWP_NOSIZE = 0x0001
-        SWP_NOACTIVATE = 0x0010
-        insert_after = HWND_TOPMOST if _is_pinned[0] else HWND_NOTOPMOST
-        _SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        if sys.platform == "win32":
+            import ctypes.wintypes
+            _SetWindowPos = ctypes.windll.user32.SetWindowPos
+            _SetWindowPos.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            _SetWindowPos.restype = ctypes.wintypes.BOOL
+            hwnd = ctypes.wintypes.HWND(int(window.winId()))
+            HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+            HWND_NOTOPMOST = ctypes.wintypes.HWND(-2)
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            insert_after = HWND_TOPMOST if _is_pinned[0] else HWND_NOTOPMOST
+            _SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        else:
+            # EWMH client message: no native-window recreation, so the window
+            # doesn't flicker/re-tile/jump on tiling WMs. Fall back to the Qt flag
+            # (preserving geometry across the forced re-show) only if X11 isn't
+            # reachable, e.g. native Wayland.
+            if not (_x_set_above and _x_set_above(int(window.winId()), bool(_is_pinned[0]))):
+                from PyQt6.QtCore import Qt as _Qt
+                _geo = window.geometry()
+                window.setWindowFlag(_Qt.WindowType.WindowStaysOnTopHint, bool(_is_pinned[0]))
+                window.show()
+                window.setGeometry(_geo)
 
     pin_btn.clicked.connect(_toggle_pin)
-    titlebar_layout.addWidget(pin_btn)
+    # Both sides get the same width, which keeps the title in the middle of the window.
+    left_side, right_side = QHBoxLayout(), QHBoxLayout()
+    titlebar_layout.addLayout(left_side, 1)
+    left_side.addWidget(pin_btn)
 
     # Gear button (settings) — callback uses late-binding since ctx doesn't exist yet
     _gear_svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{_sc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>'
@@ -199,16 +220,20 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     gear_btn.setStyleSheet(_titlebar_btn_style)
     gear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     gear_btn.setToolTip(tl('settings') if tl('settings') != 'settings' else 'Settings')
-    titlebar_layout.addWidget(gear_btn)
+    left_side.addWidget(gear_btn)
+
+    game_switch = GameSwitch(game_mode.GAMES)
+    left_side.addSpacing(4)
+    left_side.addWidget(game_switch)
+    left_side.addStretch()
 
     # Center: title
-    titlebar_layout.addStretch()
-
     title_label = QLabel(f'{tool_name} v{tool_version}')
     title_label.setStyleSheet(f"QLabel {{ color: {_tc}; font-weight: bold; background: transparent; }}")
     titlebar_layout.addWidget(title_label)
 
-    titlebar_layout.addStretch()
+    titlebar_layout.addLayout(right_side, 1)
+    right_side.addStretch()
 
     # Right side: minimize + close
     minimize_btn = QPushButton()
@@ -217,7 +242,7 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     minimize_btn.setStyleSheet(_titlebar_btn_style)
     minimize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     minimize_btn.clicked.connect(window.showMinimized)
-    titlebar_layout.addWidget(minimize_btn)
+    right_side.addWidget(minimize_btn)
 
     close_btn = QPushButton()
     close_btn.setIcon(_titlebar_svg_icon(_close_svg))
@@ -225,13 +250,21 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     close_btn.setStyleSheet(_close_btn_style)
     close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     close_btn.clicked.connect(window.close)
-    titlebar_layout.addWidget(close_btn)
+    right_side.addWidget(close_btn)
 
-    # Drag support
+    # Drag support. Prefer the compositor's own interactive move (DE-agnostic:
+    # X11 _NET_WM_MOVERESIZE / Wayland xdg_toplevel.move) via startSystemMove —
+    # manual window.move() fights tiling WMs (Hyprland), making the window dance
+    # around during a drag; handing the drag to the WM also lets it float the
+    # window. Fall back to manual move only if the compositor declines.
     _drag_pos = [None]
     def _titlebar_mouse_press(event):
         if event.button() == Qt.MouseButton.LeftButton:
-            _drag_pos[0] = event.globalPosition().toPoint() - window.frameGeometry().topLeft()
+            handle = window.windowHandle()
+            if handle is not None and handle.startSystemMove():
+                _drag_pos[0] = None
+            else:
+                _drag_pos[0] = event.globalPosition().toPoint() - window.frameGeometry().topLeft()
     def _titlebar_mouse_move(event):
         if _drag_pos[0] is not None and event.buttons() & Qt.MouseButton.LeftButton:
             window.move(event.globalPosition().toPoint() - _drag_pos[0])
@@ -285,6 +318,9 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     ctx.gui_font = gui_font
     ctx.gui_font_size = gui_font_size
     ctx.icon_btn_style = icon_btn_style
+    # The selected game. Callbacks in on_game_change run with ctx.game already updated.
+    ctx.game = game_mode.valid(settings.get_setting('game') if settings else None)
+    ctx.on_game_change = []
     ctx.tool_name = tool_name
     ctx.tool_version = tool_version
     ctx.tool_author = tool_author
@@ -354,6 +390,24 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     tabs.addTab(combat_tab, tl('combat'))
 
     ctx.current_tab_name = ''
+
+    # Tabs built on Wizard101's duels and bot commands.
+    _wizard_tabs = {tl('stats'): stats_tab, tl('bot'): bot_tab}
+
+    def _action_available(action_id):
+        meta = registry.meta.get(action_id, {})
+        return (game_mode.has_action(ctx.game, action_id)
+                and meta.get('game') in (None, ctx.game)
+                and (ctx.game == game_mode.WIZARD or meta.get('category') not in _wizard_tabs))
+    ctx.action_available = _action_available
+
+    def _show_game_tabs():
+        wizard = ctx.game == game_mode.WIZARD
+        if not wizard and tabs.currentWidget() in _wizard_tabs.values():
+            tabs.setCurrentWidget(launcher_tab)
+        for widget in _wizard_tabs.values():
+            tabs.setTabVisible(tabs.indexOf(widget), wizard)
+    ctx.on_game_change.append(_show_game_tabs)
 
     # ==================== Console Tab ====================
     console_tab = QWidget()
@@ -455,6 +509,24 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
 
     content_layout.addLayout(footer_vbox)
 
+    # Toggle states and the footer, per game: each keeps reporting while the other is shown.
+    _footer_tags = ('Title', 'Zone', 'xyz', 'pry')
+    _game_values = {game: {} for game in game_mode.GAMES}
+    _blank_footer = {tag: widget_tags[tag].text() for tag in _footer_tags}
+
+    def _is_per_game(tag):
+        return tag in _footer_tags or (
+            tag.endswith('Status') and tag not in ('FlythroughStatus', 'BotStatus'))
+
+    def _show_game_values():
+        values = _game_values[ctx.game]
+        for tag, widget in widget_tags.items():
+            if tag in _footer_tags:
+                widget.setText(values.get(tag, _blank_footer[tag]))
+            elif _is_per_game(tag):
+                widget.setChecked(values.get(tag) == 'Enabled')
+    ctx.on_game_change.append(_show_game_values)
+
     # ==================== Console Sink ====================
     global console_sink
     console_sink = logger.add(console_psg, colorize=True)
@@ -491,6 +563,33 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
 
     window.closeEvent = close_event
 
+    # Route termination signals (SIGTERM from `kill`/service stop, SIGINT from
+    # Ctrl-C) into the same graceful close as the window button, so the backend
+    # unhooks and restores the autobot before exit instead of leaving the game
+    # client dangling. Handlers run on this (main/Qt) thread; the 16ms poll_queue
+    # timer keeps the interpreter live so a pending signal fires within a frame.
+    # SIGKILL and hard crashes are uncatchable by design — the on-hook disk
+    # self-heal recovers those on the next run. Linux only: keep Windows' default
+    # Ctrl-C (KeyboardInterrupt) behavior untouched.
+    if sys.platform != "win32":
+        _shutdown_signaled = [False]
+
+        def _signal_graceful_close(signum, frame):
+            if _shutdown_signaled[0]:
+                return
+            _shutdown_signaled[0] = True
+            logger.info(f"Received signal {signum}; closing gracefully (unhooking first).")
+            try:
+                send_queue.put(GUICommand(GUICommandType.AttemptedClose))
+            except Exception:
+                pass
+
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(_sig, _signal_graceful_close)
+            except (ValueError, OSError):
+                pass  # not on the main thread, or signal unavailable
+
     # ==================== Event Loop Timer ====================
     entity_popup_ref = [None]
     update_dialog_ref = [None]
@@ -509,6 +608,26 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
             if aid not in static_ids and binding is not None and aid in registry.meta:
                 add_dynamic_hk_row(aid)
 
+    def _apply_game():
+        for callback in ctx.on_game_change:
+            callback()
+        hidden = [aid for aid in registry.meta if not _action_available(aid)]
+        send_queue.put(GUICommand(GUICommandType.SetGame, (ctx.game, hidden)))
+
+    def _select_game(game):
+        if game == ctx.game:
+            return
+        ctx.game = game
+        if settings:
+            settings.set_setting('game', game)
+        _apply_game()
+
+    game_switch.selected.connect(_select_game)
+    ctx.exports['game_switch'] = {
+        'retheme': lambda: game_switch.set_colors(ctx.btn_color_hex, ctx.text_color),
+    }
+    game_switch.set_colors(ctx.btn_color_hex, ctx.text_color)
+
     highlight_overlay = [None]  # Lazy: created on first UpdateHighlightBox
 
     # Cache stats references
@@ -524,10 +643,19 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     # Cache launcher references
     _populate_account_list = launcher.get('populate_account_list', lambda v: None)
     _rebuild_hooked_clients_list = launcher.get('rebuild_hooked_clients_list', lambda: None)
-    _refresh_account_eligibility = launcher.get('refresh_account_eligibility', lambda v: None)
+    _refresh_account_eligibility = launcher.get('refresh_account_eligibility', lambda: None)
     _hooking_handles = launcher.get('hooking_handles', set())
     _last_hooked_data = launcher.get('last_hooked_data', {})
     account_list = launcher.get('account_list')
+
+    def _show_client_count():
+        count = sum(info.get('game', game_mode.WIZARD) == ctx.game
+                    for info in _last_hooked_data.get('hooked', []))
+        for exports, name in ((hotkeys_exports, 'update_multi_client_state'),
+                              (dev_utils_exports, 'update_mass_state')):
+            if name in exports:
+                exports[name](count)
+    ctx.on_game_change.append(_show_client_count)
 
     def poll_queue():
         try:
@@ -544,8 +672,12 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
                         send_queue.put(GUICommand(GUICommandType.AttemptedClose))
 
                     case GUICommandType.UpdateWindow:
-                        tag = com.data[0]
-                        value = com.data[1]
+                        tag, value, *rest = com.data
+                        if _is_per_game(tag):
+                            game = rest[0] if rest else game_mode.WIZARD
+                            _game_values[game][tag] = value
+                            if game != ctx.game:
+                                continue
                         if tag == 'EnemyInput':
                             if _swapped[0]:
                                 duel_circle.set_ally_name(str(value))
@@ -680,7 +812,7 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
 
                     case GUICommandType.InvokeAction:
                         action_cb = registry.callbacks.get(com.data)
-                        if action_cb:
+                        if action_cb and _action_available(com.data):
                             action_cb()
 
                     case GUICommandType.UpdateAccountList:
@@ -691,21 +823,17 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
                         if com.data:
                             managed_accounts = com.data.get('managed_accounts', [])
                             widget_tags['managed_accounts'] = set(managed_accounts)
-                            _refresh_account_eligibility(managed_accounts)
-                            _hooking_handles.intersection_update(set(com.data.get('unmanaged', [])))
+                            _hooking_handles.intersection_update(
+                                set(com.data.get('unmanaged', [])) | set(com.data.get('unmanaged_pirate', []))
+                            )
                             _last_hooked_data.clear()
                             _last_hooked_data.update(com.data)
                         else:
                             _last_hooked_data.clear()
                             _hooking_handles.clear()
                         _rebuild_hooked_clients_list()
-                        _update_mc = hotkeys_exports.get('update_multi_client_state')
-                        hooked_count = len(_last_hooked_data.get('hooked', []))
-                        if _update_mc:
-                            _update_mc(hooked_count)
-                        _update_dev_mass = dev_utils_exports.get('update_mass_state')
-                        if _update_dev_mass:
-                            _update_dev_mass(hooked_count)
+                        _refresh_account_eligibility()
+                        _show_client_count()
 
                     case GUICommandType.ShowUpdatePrompt:
                         info = com.data or {}
@@ -766,10 +894,18 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     timer.start(16)
 
     window.show()
+    # Reassert always-on-top through EWMH once mapped: at creation Qt's
+    # WindowStaysOnTopHint may be dropped/ignored by tiling WMs, but the
+    # _NET_WM_STATE_ABOVE client message on the live window is honored.
+    if gui_on_top and _x_set_above is not None:
+        _x_set_above(int(window.winId()), True)
     # Lock width to the tab bar width + content margins
     tab_bar_width = tabs.tabBar().sizeHint().width()
     margins = content_layout.contentsMargins()
     window.setFixedWidth(tab_bar_width + margins.left() + margins.right() + 8)
+    # Only now, so the width fits the tabs of either game and stays put when switching.
+    game_switch.select(ctx.game)
+    _apply_game()
     app.exec()
 
     # After app exits, signal backend

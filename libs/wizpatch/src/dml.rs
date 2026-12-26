@@ -1,6 +1,5 @@
-//! XML file-list parser. MilkLauncher only patches Wizard101, whose file list
-//! is served as XML (`.xml`); the binary DML format used by Pirate101 is not
-//! ported.
+//! File-list parsers: Wizard101 serves its list as XML (`.xml`), Pirate101 only
+//! in KingsIsle's binary DML format (`.bin`).
 
 use std::collections::HashMap;
 
@@ -112,4 +111,156 @@ pub fn parse_records_from_xml(data: &[u8]) -> Result<HashMap<String, Vec<Record>
     let mut out = HashMap::new();
     out.insert("records".to_string(), records);
     Ok(out)
+}
+
+/// Reads a binary DML file. Every table is a record count, a template naming
+/// its fields, then the records; each message starts with a service and type
+/// byte and its own length.
+struct DmlReader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> DmlReader<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], WizPatchError> {
+        let bytes = self
+            .at
+            .checked_add(count)
+            .and_then(|end| self.data.get(self.at..end))
+            .ok_or_else(|| WizPatchError::Protocol("file list ends early".into()))?;
+        self.at += count;
+        Ok(bytes)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], WizPatchError> {
+        Ok(self.take(N)?.try_into().expect("take returned N bytes"))
+    }
+
+    fn string(&mut self) -> Result<String, WizPatchError> {
+        let len = u16::from_le_bytes(self.array()?) as usize;
+        Ok(self.take(len)?.iter().map(|&b| b as char).collect())
+    }
+
+    /// Whether a message of this type comes next.
+    fn next_is(&self, kind: u8) -> bool {
+        self.data.get(self.at..self.at + 2) == Some(&[DML_SERVICE, kind][..])
+    }
+
+    /// Enters a message of this type; returns where it ends.
+    fn message(&mut self, kind: u8) -> Result<usize, WizPatchError> {
+        if !self.next_is(kind) {
+            return Err(WizPatchError::Protocol(format!(
+                "unexpected data in the file list at {}",
+                self.at
+            )));
+        }
+        let start = self.at;
+        self.at += 2;
+        Ok(start + u16::from_le_bytes(self.array()?) as usize)
+    }
+
+    fn value(&mut self, kind: u8) -> Result<Field, WizPatchError> {
+        Ok(match kind {
+            1 => Field::Int(u64::from_le_bytes(self.array()?) as i64),
+            2 => Field::Int(i32::from_le_bytes(self.array()?) as i64),
+            3 => Field::Int(u32::from_le_bytes(self.array()?) as i64),
+            4 => Field::Text(f32::from_le_bytes(self.array()?).to_string()),
+            5 => Field::Int(i8::from_le_bytes(self.array()?) as i64),
+            6 => Field::Int(u8::from_le_bytes(self.array()?) as i64),
+            7 => Field::Int(u16::from_le_bytes(self.array()?) as i64),
+            8 => Field::Text(f64::from_le_bytes(self.array()?).to_string()),
+            9 => Field::Text(self.string()?),
+            other => {
+                return Err(WizPatchError::Protocol(format!(
+                    "unknown field type {other} in the file list"
+                )))
+            }
+        })
+    }
+}
+
+const DML_SERVICE: u8 = 2;
+const DML_TEMPLATE: u8 = 1;
+const DML_RECORD: u8 = 2;
+
+/// Parses the binary file list into the same shape as [`parse_records_from_xml`].
+pub fn parse_records_from_bin(data: &[u8]) -> Result<HashMap<String, Vec<Record>>, WizPatchError> {
+    let mut reader = DmlReader { data, at: 0 };
+    let mut records = Vec::new();
+    while reader.at < data.len() {
+        reader.take(4)?; // record count; the records are self-delimiting
+        let end = reader.message(DML_TEMPLATE)?;
+        let mut fields = Vec::new();
+        let mut table = String::new();
+        while reader.at < end {
+            let name = reader.string()?;
+            let [kind, _flags] = reader.array()?;
+            if name == "_TargetTable" {
+                table = reader.string()?;
+            } else {
+                fields.push((name, kind));
+            }
+        }
+        while reader.next_is(DML_RECORD) {
+            reader.message(DML_RECORD)?;
+            let mut record = HashMap::new();
+            for (name, kind) in &fields {
+                record.insert(name.clone(), reader.value(*kind)?);
+            }
+            if !IGNORED.contains(&table.as_str()) {
+                records.push(record);
+            }
+        }
+    }
+    Ok(HashMap::from([("records".to_string(), records)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string(text: &str) -> Vec<u8> {
+        [&(text.len() as u16).to_le_bytes()[..], text.as_bytes()].concat()
+    }
+
+    fn message(kind: u8, body: Vec<u8>) -> Vec<u8> {
+        let len = (body.len() + 4) as u16;
+        [&[DML_SERVICE, kind][..], &len.to_le_bytes(), &body].concat()
+    }
+
+    fn table(name: &str, files: &[(&str, u32)]) -> Vec<u8> {
+        let template = [
+            string("SrcFileName"), vec![9, 0], string("CRC"), vec![3, 0],
+            string("_TargetTable"), vec![9, 0], string(name),
+        ];
+        let mut out = (files.len() as u32).to_le_bytes().to_vec();
+        out.extend(message(DML_TEMPLATE, template.concat()));
+        for (file, crc) in files {
+            out.extend(message(DML_RECORD, [string(file), crc.to_le_bytes().to_vec()].concat()));
+        }
+        out
+    }
+
+    #[test]
+    fn reads_every_table_but_the_index() {
+        let list = [
+            table("_TableList", &[("Base", 0)]),
+            table("Base", &[("Bin/Pirate.exe", 0xFFFF_FFFF), ("Data/Root.wad", 7)]),
+            table("Empty", &[]),
+            table("Extra", &[("Data/Zone.wad", 9)]),
+        ]
+        .concat();
+        let parsed = parse_records_from_bin(&list).unwrap();
+        let found: Vec<_> = parsed["records"]
+            .iter()
+            .map(|r| (r["SrcFileName"].as_str().unwrap(), r["CRC"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            found,
+            [("Bin/Pirate.exe", 0xFFFF_FFFF), ("Data/Root.wad", 7), ("Data/Zone.wad", 9)]
+        );
+        for cut in [3, 20, list.len() - 1] {
+            assert!(parse_records_from_bin(&list[..cut]).is_err());
+        }
+    }
 }

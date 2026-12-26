@@ -126,7 +126,7 @@ pub async fn patch(opts: &PatchOptions) -> Result<PatchStats, WizPatchError> {
     println!("Revision: {revision}");
     println!("Base URL: {}", urls.base_url);
 
-    let mut records = get_file_list_records(&urls.file_list_url).await?;
+    let mut records = get_file_list_records(opts.game, &urls.file_list_url).await?;
     let list_total = records.len();
 
     // Apply the glob/substring selection (empty = keep all).

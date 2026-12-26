@@ -7,6 +7,8 @@ venv
 testbot.txt
 *.spec
 !Deimos.spec
+!Deimos-linux.spec
+!scripts/macos/Deimos-macos.spec
 build/
 dist/
 *.env
@@ -14,6 +16,10 @@ dist/
 .secret
 .secrets
 *.lock
+!/flake.lock
+!/scripts/macos/launcher/Cargo.lock
 !.gitignore
 .*
 target/
+type_dumps/
+/Deimos/

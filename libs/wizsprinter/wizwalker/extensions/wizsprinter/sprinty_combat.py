@@ -1,4 +1,5 @@
 import asyncio
+from loguru import logger
 from typing import *
 
 import wizwalker
@@ -30,6 +31,10 @@ _DEBUG = _os.environ.get("DEIMOS_COMBAT_DEBUG", "").lower() in ("1", "true", "ye
 def _dbg(msg: str) -> None:
     if _DEBUG:
         print(msg)
+
+
+class CombatActionFailed(RuntimeError):
+    """An attempted action was not acknowledged; dependent moves must stop."""
 
 
 async def _flatten_effect(effect, out: List, depth: int = 0):
@@ -347,7 +352,7 @@ async def does_card_contain_reqs(card: CombatCard, template: TemplateSpell) -> b
     matched_reqs = 0
     needed_matches = len(reqs_to_check)
 
-    if SpellType.type_damage in template.requirements:
+    if _DEBUG and SpellType.type_damage in template.requirements:
         card_name = await card.name()
         eff_info = []
         for e in effects:
@@ -499,14 +504,7 @@ class SprintyCombat(CombatHandler):
             return []
 
     async def get_num_card_windows(self) -> int:
-        hand = (await self.client.root_window.get_windows_with_name("Hand"))[0]
-        num = 0
-        for i in range(7):
-            card = await hand.get_child_by_name(f"Card{i+1}")
-            if await card.is_visible():
-                num += 1
-
-        return num
+        return await super().get_num_card_windows()
 
     async def get_card_named(self, name: str) -> Optional[CombatCard]:
         try:
@@ -725,10 +723,8 @@ class SprintyCombat(CombatHandler):
             raise NotImplementedError("Unknown spell config type")
 
     async def disc_on_target(self, targ: CombatCard):
-        pre_discard_count = await self.get_num_card_windows()
-        await targ.discard()
-        while await self.get_num_card_windows() == pre_discard_count:
-            await asyncio.sleep(0.1)
+        if await targ.discard() is False:
+            raise CombatActionFailed("Discard was not confirmed")
         self.cur_card_count -= 1
 
     async def try_get_config_target(self, target: TargetData) -> Union[bool, Optional[CombatMember]]:
@@ -1534,7 +1530,10 @@ class SprintyCombat(CombatHandler):
                     if await draw_window.is_control_grayed():
                         break
                     await self.draw_button()
-                    while await self.get_num_card_windows() == card_count:
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while await self.get_num_card_windows() <= card_count:
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise CombatActionFailed("Draw was not confirmed")
                         await asyncio.sleep(0.1)
                     self.cur_card_count += 1
                     await asyncio.sleep(self.config.cast_time*2)
@@ -1586,9 +1585,8 @@ class SprintyCombat(CombatHandler):
             if single == "willcast":
                 if willcasted:
                     return True
-                spell_checkbox_windows = await self.client.root_window.get_windows_with_type("SpellCheckBox")
-
-                wnd = ([x for x in spell_checkbox_windows if await x.name() == "PetCard"])[0]
+                hand = await self.get_hand_window()
+                wnd = await hand.get_child_by_name("PetCard")
 
                 if await wnd.flags() - WindowFlags.disabled >= 0:
                     return True
@@ -1651,7 +1649,8 @@ class SprintyCombat(CombatHandler):
         # Multi-target spell — wrap single target in list for confirm button flow.
         # Use "enemies" / "allies" targets to select all, or select(...) for specific targets.
         is_mt = await card_is_multi_target(cur_card)
-        _dbg(f"[MT-DBG] card={await cur_card.name()}, is_multi_target={is_mt}, target={target}, target_type={type(target).__name__}")
+        if _DEBUG:
+            _dbg(f"[MT-DBG] card={await cur_card.name()}, is_multi_target={is_mt}, target={target}, target_type={type(target).__name__}")
         if is_mt:
             if target is None:
                 _dbg(f"[MT-DBG] multi-target but target is None")
@@ -1671,10 +1670,8 @@ class SprintyCombat(CombatHandler):
                         return False
                     previous_cards = await self.get_cards()
                     previous_card_names = Counter([await card.name() for card in previous_cards])
-                    pre_enchant_count = len(await self.get_cards())
-                    while len(await self.get_cards()) == pre_enchant_count:
-                        await enchant_card.cast(cur_card, sleep_time=self.config.cast_time*2)
-                        await asyncio.sleep(self.config.cast_time*2) # give it some time for card list to update
+                    if await enchant_card.cast(cur_card, sleep_time=self.config.cast_time*2) is False:
+                        raise CombatActionFailed("Enchant was not confirmed")
 
                     self.cur_card_count -= 1
                     new_cards = await self.get_cards()
@@ -1686,10 +1683,8 @@ class SprintyCombat(CombatHandler):
                             second_enchant_card = await self.try_get_spell(move_config.move.second_enchant, only_enchants=False)
                             if second_enchant_card != "none":
                                 if second_enchant_card is not None:
-                                    pre_enchant_count = len(await self.get_cards())
-                                    while len(await self.get_cards()) == pre_enchant_count:
-                                        await second_enchant_card.cast(cur_card, sleep_time=self.config.cast_time*2)
-                                        await asyncio.sleep(self.config.cast_time*2) # give it some time for card list to update
+                                    if await second_enchant_card.cast(cur_card, sleep_time=self.config.cast_time*2) is False:
+                                        raise CombatActionFailed("Enchant was not confirmed")
                                     self.cur_card_count -= 1
                                 
                                 elif second_enchant_card is None and (isinstance(move_config.move.second_enchant, TemplateSpell) and not move_config.move.second_enchant.optional):
@@ -1720,7 +1715,6 @@ class SprintyCombat(CombatHandler):
             while to_cast != None:
                 try:
                     if isinstance(target, Spell):
-                        card_count = await self.get_num_card_windows()
                         target = await self.try_get_spell(target, castable=False, multi=True, only_enchantable=True)
                         if target:
                             if type(target) is list:
@@ -1748,26 +1742,19 @@ class SprintyCombat(CombatHandler):
                                             break
                                     if is_enchant:
                                         break
-                            await to_cast.cast(target, sleep_time=self.config.cast_time*2)
-                            while await self.get_num_card_windows() == card_count:
-                                await asyncio.sleep(0.1)
+                            if await to_cast.cast(target, sleep_time=self.config.cast_time*2) is False:
+                                raise CombatActionFailed("Enchant was not confirmed")
                             self.cur_card_count -= 1
-                            await asyncio.sleep(self.config.cast_time) # give it some time for card list to update
                         break
+                    card_count = await self.get_num_card_windows()
                     await to_cast.cast(target, sleep_time=self.config.cast_time*2)
-                    await asyncio.sleep(self.config.cast_time) # give it some time for card list to update
-                    if fused:
-                        to_cast = await self.try_get_spell(NamedSpell(name=fused, is_literal=True))
-                    elif needs_post_filter:
-                        # Don't loop another cast — the next template match may not
-                        # satisfy our filters, and we've consumed the one that did.
-                        to_cast = None
-                    else:
-                        to_cast = await self.try_get_spell(move_config.move.card)
-                except ValueError:
-                    break # Issue: 8
-        except wizwalker.errors.WizWalkerMemoryError or ValueError:
-            pass # Let it happen if it happens
+                    if not await to_cast._wait_cards_below(card_count):
+                        raise CombatActionFailed("Spell selection was not confirmed")
+                    return True
+                except ValueError as exc:
+                    raise CombatActionFailed("Card changed during the action") from exc
+        except (wizwalker.errors.WizWalkerMemoryError, ValueError) as exc:
+            raise CombatActionFailed("Unable to confirm combat action") from exc
         return True
 
     async def fail_turn(self):
@@ -1786,11 +1773,21 @@ class SprintyCombat(CombatHandler):
             self.config.attach_combat(self) # For safety. Could probably also do this in handle_comba
 
             real_round = await self.round_number()
-            _dbg_castable = await self.get_castable_cards()
-            _dbg_names = [await c.name() for c in _dbg_castable]
-            _dbg(f"[MT-DBG] castable cards: {_dbg_names}")
-            await self._inspect_deck_once()
-            self.cur_card_count = len(await self.get_cards()) + (await self.get_card_counts())[0]
+            if _DEBUG:
+                _dbg_castable = await self.get_castable_cards()
+                _dbg_names = [await c.name() for c in _dbg_castable]
+                _dbg(f"[MT-DBG] castable cards: {_dbg_names}")
+                await self._inspect_deck_once()
+            setup_started = asyncio.get_running_loop().time()
+            try:
+                hand_count = await wizwalker.utils.maybe_wait_for_any_value_with_timeout(
+                    self.get_num_card_windows, sleep_time=0.1, timeout=2.0)
+            except wizwalker.errors.ExceptionalTimeout:
+                logger.warning("Combat round {} stopped: hand UI was not ready", real_round)
+                return
+            self.cur_card_count = hand_count + (await self.get_card_counts())[0]
+            logger.debug("Combat round {}: hand setup {:.3f}s", real_round,
+                         asyncio.get_running_loop().time() - setup_started)
                 
             if not self.had_first_round:
                 current_round = real_round - 1
@@ -1806,13 +1803,15 @@ class SprintyCombat(CombatHandler):
             member: CombatMember = None
             try:
                 member = await wizwalker.utils.maybe_wait_for_any_value_with_timeout(
-                    self.get_client_member,
-                    timeout=2.0
+                    lambda: self.get_client_member(retries=1, sleep_time=0),
+                    sleep_time=0.1, timeout=2.0
                 )
             except wizwalker.errors.ExceptionalTimeout:
                 # TODO: Maybe make this more dramatic
                 await self.fail_turn() # This is quite catastrophic. Use default fail for now
             
+            logger.debug("Combat round {}: setup total {:.3f}s", real_round,
+                         asyncio.get_running_loop().time() - setup_started)
             if member is not None:
                 if await member.is_stunned():
                     await self.fail_turn()
@@ -1824,8 +1823,17 @@ class SprintyCombat(CombatHandler):
                         self.rel_round_offset -= 1
                     if round_config is not None:
                         for p in round_config.priorities:  # go through rounds priorities
-                            if await self.try_execute_config(p):
-                                break  # we found a working priority and managed to cast it
+                            action_started = asyncio.get_running_loop().time()
+                            try:
+                                succeeded = await self.try_execute_config(p)
+                            except CombatActionFailed as exc:
+                                logger.warning("Combat round {} stopped: {}", real_round, exc)
+                                return
+                            finally:
+                                logger.debug("Combat round {}: priority {} took {:.3f}s", real_round,
+                                             p.move, asyncio.get_running_loop().time() - action_started)
+                            if succeeded:
+                                break
                         else:
                             await self.pass_button()
                     else:  # Very bad. Probably using empty config

@@ -22,6 +22,9 @@ console=控制台
 # 开关
 toggles=开关
 speedhack=加速
+combat_speedup=战斗/航行加速
+auto_chest=自动开箱
+auto_wisps=自动拾取光球
 combat_toggle=自动战斗
 dialogue=自动对话
 sigil=传送阵
@@ -254,6 +257,10 @@ settings_save=保存
 settings_cancel=取消
 
 setting_speed_multiplier=速度倍率
+setting_combat_speedup=战斗/航行加速倍率
+setting_use_wounded_companions=使用受伤的伙伴
+setting_pick_companions=每场战斗自动选择最佳伙伴
+setting_pick_powers=每场战斗自动排列技能顺序
 setting_use_potions=使用药水
 setting_buy_potions=购买药水
 setting_rich_presence=在线状态显示
@@ -280,6 +287,7 @@ setting_hitter_client=输出客户端
 setting_ignore_pet_level_up=忽略宠物升级
 setting_only_dance_game=只玩跳舞游戏
 setting_client_resizing=调整客户端窗口大小
+setting_chained_teleport=链式传送（长距离分段传送）
 setting_remember_chosen_clients=记住已选择客户端
 setting_verify_patch_files=启动前验证/修补游戏文件
 setting_check_for_updates=启动时检查更新
@@ -332,3 +340,4 @@ orientation_pry=朝向（PRY）：
 
 # 状态弹窗
 combat_stats=战斗统计
+pirate_game_path=Pirate101 路径

@@ -222,8 +222,9 @@ class HangingSpellEffect(Enum):
 
 
 class Requirement(DynamicMemoryObject, PropertyClass):
+    WIZ_TYPE = "Requirement"
     async def apply_not(self) -> bool:
-        return await self.read_value_from_offset(72, Primitive.bool)
+        return await self.read_value_from_member("m_applyNOT", Primitive.bool)
 
     async def operator(self) -> Operator:
         return await self.read_enum(76, Operator)
@@ -280,6 +281,7 @@ class ConditionalSpellEffectRequirement(Requirement):
 
 
 class ReqHangingCharm(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqHangingCharm"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -301,13 +303,14 @@ class ReqHangingCharm(ConditionalSpellEffectRequirement):
         return await self.read_enum(88, HangingDisposition)
 
     async def min_count(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_minCount", Primitive.int32)
 
     async def max_count(self) -> int:
-        return await self.read_value_from_offset(96, Primitive.int32)
+        return await self.read_value_from_member("m_maxCount", Primitive.int32)
 
 
 class ReqCombatHealth(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqCombatHealth"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         member_health_percentage = await member.health() / await member.max_health()
@@ -318,13 +321,14 @@ class ReqCombatHealth(ConditionalSpellEffectRequirement):
         )
 
     async def min_percent(self) -> float:
-        return await self.read_value_from_offset(88, Primitive.float32)
+        return await self.read_value_from_member("m_fMinPercent", Primitive.float32)
 
     async def max_percent(self) -> float:
-        return await self.read_value_from_offset(92, Primitive.float32)
+        return await self.read_value_from_member("m_fMaxPercent", Primitive.float32)
 
 
 class ReqHangingOverTime(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqHangingOverTime"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -344,10 +348,10 @@ class ReqHangingOverTime(ConditionalSpellEffectRequirement):
         return await self.read_enum(88, HangingDisposition)
 
     async def min_count(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_minCount", Primitive.int32)
 
     async def max_count(self) -> int:
-        return await self.read_value_from_offset(96, Primitive.int32)
+        return await self.read_value_from_member("m_maxCount", Primitive.int32)
 
 
 school_id_to_names = {
@@ -372,6 +376,7 @@ school_to_str = {index: i for i, index in school_id_to_names.items()}
 
 
 class ReqIsSchool(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqIsSchool"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -379,7 +384,7 @@ class ReqIsSchool(ConditionalSpellEffectRequirement):
         return await self.magic_school_name() == school_to_str[school_id]
 
     async def magic_school_name(self) -> str:
-        return await self.read_string_from_offset(88)
+        return await self.read_string_from_offset(self._member_offset("m_magicSchoolName"))
 
 
 class ReqHangingAura(ConditionalSpellEffectRequirement):
@@ -396,6 +401,7 @@ class ReqHangingAura(ConditionalSpellEffectRequirement):
     multiple sub-effect entries from a single aura cast, which is fine since
     this is a presence check (any match returns True).
     """
+    WIZ_TYPE = "ReqHangingAura"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -420,13 +426,14 @@ class ReqHangingAura(ConditionalSpellEffectRequirement):
         return await self.read_enum(92, HangingDisposition)
 
     async def any_type(self) -> bool:
-        return await self.read_value_from_offset(96, Primitive.bool)
+        return await self.read_value_from_member("m_anyType", Primitive.bool)
 
     async def global_effect(self) -> bool:
-        return await self.read_value_from_offset(97, Primitive.bool)
+        return await self.read_value_from_member("m_globalEffect", Primitive.bool)
 
 
 class ReqHangingWard(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqHangingWard"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -446,13 +453,14 @@ class ReqHangingWard(ConditionalSpellEffectRequirement):
         return await self.read_enum(88, HangingDisposition)
 
     async def min_count(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_minCount", Primitive.int32)
 
     async def max_count(self) -> int:
-        return await self.read_value_from_offset(96, Primitive.int32)
+        return await self.read_value_from_member("m_maxCount", Primitive.int32)
 
 
 class ReqHangingEffectType(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqHangingEffectType"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -466,16 +474,16 @@ class ReqHangingEffectType(ConditionalSpellEffectRequirement):
         return await self.read_enum(88, SpellEffects)
 
     async def param_low(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_disposition", Primitive.int32)
 
     async def param_high(self) -> int:
-        return await self.read_value_from_offset(96, Primitive.int32)
+        return await self.read_value_from_member("m_param_low", Primitive.int32)
 
     async def min_count(self) -> int:
-        return await self.read_value_from_offset(100, Primitive.int32)
+        return await self.read_value_from_member("m_param_high", Primitive.int32)
 
     async def max_count(self) -> int:
-        return await self.read_value_from_offset(104, Primitive.int32)
+        return await self.read_value_from_member("m_min_count", Primitive.int32)
 
 
 class ReqPvPCombat(ConditionalSpellEffectRequirement):
@@ -486,6 +494,7 @@ class ReqPvPCombat(ConditionalSpellEffectRequirement):
 
 
 class ReqShadowPipCount(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqShadowPipCount"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -493,13 +502,14 @@ class ReqShadowPipCount(ConditionalSpellEffectRequirement):
         return await self.min_pips() <= num_shadow_pip <= await self.max_pips()
 
     async def min_pips(self) -> int:
-        return await self.read_value_from_offset(88, Primitive.int32)
+        return await self.read_value_from_member("m_minPips", Primitive.int32)
 
     async def max_pips(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_maxPips", Primitive.int32)
 
 
 class ReqPipCount(ConditionalSpellEffectRequirement):
+    WIZ_TYPE = "ReqPipCount"
     async def _evaluate(self, data: dict[str, Any]) -> bool:
         member = await self.get_target(data)
         participant = await member.get_participant()
@@ -507,10 +517,10 @@ class ReqPipCount(ConditionalSpellEffectRequirement):
         return await self.min_pips() <= num_power_pip <= await self.max_pips()
 
     async def min_pips(self) -> int:
-        return await self.read_value_from_offset(88, Primitive.int32)
+        return await self.read_value_from_member("m_minPips", Primitive.int32)
 
     async def max_pips(self) -> int:
-        return await self.read_value_from_offset(92, Primitive.int32)
+        return await self.read_value_from_member("m_maxPips", Primitive.int32)
 
 
 class ReqMinion(ConditionalSpellEffectRequirement):

@@ -1,3 +1,4 @@
+import sys
 import asyncio
 import struct
 import warnings
@@ -26,6 +27,7 @@ from .memory import (
     CurrentRootWindow,
     CurrentGameClient,
     CurrentSocialSystemsManager,
+    CurrentCalescentTrackerPosition,
     DuelPhase,
     HookHandler,
     CurrentRenderContext,
@@ -41,6 +43,7 @@ from .memory.memory_objects.quest_client_manager import QuestClientManager
 from .memory.memory_objects.core_object import CoreObject
 from .memory.memory_objects.game_object_template import WizGameObjectTemplate
 from .memory.memory_objects.enums import ObjectType
+from .memory.type_dump import get_type_dump
 from .mouse_handler import MouseHandler
 from .utils import (
     XYZ,
@@ -82,12 +85,14 @@ class Client:
         self.game_client = CurrentGameClient(self.hook_handler)
         self.social_systems_manager = CurrentSocialSystemsManager(self.hook_handler)
         self.chat_owner = CurrentChatOwner(self.hook_handler)
+        self.calescent_tracker_position = CurrentCalescentTrackerPosition(self.hook_handler)
 
         self._teleport_helper = TeleportHelper(self.hook_handler)
 
         self._disable_drops_bool = None
         self._auto_puzzle_bool = None
-        self._teleport_distance = 2000
+        self._teleport_distance = 4000
+        self._currently_teleporting = False
         self._server_move_snapback_bool = None
         self._server_teleport_snapback_bool = None
         self._template_ids = None
@@ -263,6 +268,10 @@ class Client:
             wait_for_ready: If this should wait for hooks to be ready to use (duel exempt)
             timeout: How long to wait for hook values to be witten (None for no timeout)
         """
+        # Resolve the type dump here so a missing or unbuildable one is a single
+        # clear error at attach rather than one at every member-name read.
+        get_type_dump(self._pymem)
+
         await self.hook_handler.activate_all_hooks(
             wait_for_ready=wait_for_ready, timeout=timeout
         )
@@ -508,6 +517,10 @@ class Client:
     async def modify_teleport_distance(self, value: int):
         self._teleport_distance = value
 
+    async def is_calescent_tracker_active(self) -> bool:
+        calescent_tracker_active_bool = await self.hook_handler.read_calescent_tracker_active_bool()
+        return await self.hook_handler.read_typed(calescent_tracker_active_bool, Primitive.bool)
+
     async def teleport(
             self,
             xyz: XYZ,
@@ -531,6 +544,22 @@ class Client:
             purge_on_after_unuser_fixer: If should wait for inuse flag after and reset if not set
             purge_on_after_unuser_fixer_timeout: Time to wait for inuse flag to reset if not set
         """
+        if not self.hook_handler._supports_inline_hooks:
+            # macOS/Rosetta: the inline movement-teleport hook can't fire. Apply the
+            # teleport by writing the player's position directly — visually confirmed
+            # to move the character. There's no collision stepping, so a target inside
+            # geometry may be snapped back by the server (same as a short Windows hop).
+            # Return before the re-entrancy guard below so the flag isn't left stuck.
+            await self.body.write_position(xyz)
+            if yaw is not None:
+                await self.body.write_yaw(yaw)
+            return
+
+        if self._currently_teleporting:
+            return
+
+        self._currently_teleporting = True
+
         client_object_addr = await self.client_object.read_base_address()
 
         player_is_mounted = False
@@ -559,8 +588,10 @@ class Client:
         distance_from_final = math.dist((xyz.x, xyz.y), (current_xyz.x, current_xyz.y))
 
         teleport_distance = (1.4 * self._teleport_distance) if player_is_mounted else self._teleport_distance
+        teleport_distance_on_fail = int(teleport_distance * 0.5)
+        teleport_distance_snapback_unlikely = 2800 if player_is_mounted else 2000
 
-        if teleport_distance == 0 or distance_from_final <= teleport_distance:
+        if teleport_distance == 0 or distance_from_final <= teleport_distance_snapback_unlikely:
             await self._teleport_object(
                 client_object_addr,
                 xyz,
@@ -573,15 +604,23 @@ class Client:
             if yaw is not None:
                 await self.body.write_yaw(yaw)
 
+            self._currently_teleporting = False
+
             return
 
         angle = math.atan2(xyz.y - current_xyz.y, xyz.x - current_xyz.x)
+        current_teleport_distance = teleport_distance
+        fail_counter = 0
 
         await self.reset_server_move_snapback()
 
         while distance_from_final > teleport_distance:
-            step_x = current_xyz.x + (teleport_distance * math.cos(angle))
-            step_y = current_xyz.y + (teleport_distance * math.sin(angle))
+            if fail_counter >= 5:
+                await asyncio.sleep(1)
+                fail_counter = 0
+
+            step_x = current_xyz.x + (current_teleport_distance * math.cos(angle))
+            step_y = current_xyz.y + (current_teleport_distance * math.sin(angle))
 
             new_xyz = XYZ(step_x, step_y, -131068) # 32769
             #print(new_xyz)
@@ -600,18 +639,28 @@ class Client:
                     self.is_server_move_snapbacked,
                     value=True,
                     sleep_time=0.01,
-                    timeout=0.3,
+                    timeout=0.5,
                 )
 
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.3)
+                current_teleport_distance = teleport_distance_on_fail
+                fail_counter += 1
+                continue
             except ExceptionalTimeout:
-                pass
+                current_teleport_distance = teleport_distance
+                fail_counter = 0
 
             current_xyz = await self.client_object.location() if pet_mode else await self.body.position()
 
             distance_from_final = math.dist((xyz.x, xyz.y), (current_xyz.x, current_xyz.y))
 
+        fail_counter = 0
+
         while True:
+            if fail_counter >= 5:
+                await asyncio.sleep(1)
+                fail_counter = 0
+
             await self._teleport_object(
                 client_object_addr,
                 xyz,
@@ -626,15 +675,18 @@ class Client:
                     self.is_server_move_snapbacked,
                     value=True,
                     sleep_time=0.01,
-                    timeout=0.3,
+                    timeout=0.5,
                 )
 
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.3)
+                fail_counter += 1
             except ExceptionalTimeout:
                 break
 
         if yaw is not None:
             await self.body.write_yaw(yaw)
+
+        self._currently_teleporting = False
 
     async def _teleport_object(
             self,
@@ -655,6 +707,7 @@ class Client:
             await maybe_wait_for_value_with_timeout(
                 self._teleport_helper.should_update,
                 value=False,
+                sleep_time=0.01,
                 timeout=wait_on_inuse_timeout,
             )
 
@@ -664,21 +717,37 @@ class Client:
         await self._teleport_helper.write_position(xyz)
         await self._teleport_helper.write_should_update(True)
 
-        for je in jes:
-            await self.hook_handler.write_bytes(je, b"\x90" * 6)
+        await self.hook_handler.replace_instructions([(je, b"\x90" * 6) for je in jes])
 
         if purge_on_after_unuser_fixer:
+            timed_out = False
             try:
                 await maybe_wait_for_value_with_timeout(
                     self._teleport_helper.should_update,
+                    # On Linux the je's stay NOPed until this returns and Python
+                    # restores them, so poll tightly: at the default 0.5 s cadence
+                    # the movement code is disabled for up to half a second after
+                    # landing and residual motion (worse with speedhack) drifts
+                    # the character. A few ms keeps it close to Windows' same-frame
+                    # restore. Windows self-restores in the hook, so cadence is moot.
+                    sleep_time=0.005 if sys.platform != "win32" else 0.01,
                     value=False,
                     timeout=purge_on_after_unuser_fixer_timeout,
                 )
             except ExceptionalTimeout:
-                movement_teleport_hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
-                for je, old_bytes in zip(jes, movement_teleport_hook._old_jes_bytes):
-                    await self.hook_handler.write_bytes(je, old_bytes)
+                timed_out = True
 
+            # On Windows the injected hook restores the NOPed je bytes itself right
+            # after applying the teleport, so only a timeout (teleport never landed)
+            # needs the manual fixer. On Linux the hook can't self-modify its own
+            # r-x .text, so the je's must be restored here on every path; a timeout
+            # additionally means should_update must be cleared by hand.
+            if timed_out or sys.platform != "win32":
+                movement_teleport_hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
+                await self.hook_handler.replace_instructions(
+                    list(zip(jes, movement_teleport_hook._old_jes_bytes))
+                )
+            if timed_out:
                 await self._teleport_helper.write_should_update(False)
 
     async def enable_drops(self):
@@ -849,8 +918,9 @@ class Client:
 
         movement_update_address = await self._get_movement_update_address()
         self._movement_update_original_bytes = await self.hook_handler.read_bytes(movement_update_address, 3)
-        # 3x nop
-        await self.hook_handler.write_bytes(movement_update_address, b"\x90\x90\x90")
+        # 3x nop — via write_code so it takes effect under Rosetta (an external write
+        # to already-translated code is ignored; the guest W^X write re-translates).
+        await self.hook_handler.write_code(movement_update_address, b"\x90\x90\x90")
 
         self._movement_update_patched = True
 
@@ -859,7 +929,7 @@ class Client:
             return
 
         movement_update_address = await self._get_movement_update_address()
-        await self.hook_handler.write_bytes(movement_update_address, self._movement_update_original_bytes)
+        await self.hook_handler.write_code(movement_update_address, self._movement_update_original_bytes)
 
         self._movement_update_patched = False
 
@@ -908,7 +978,7 @@ class Client:
                 b"\x48\xBA" + packed_new_camera_address +  # mov rdx, new_cam_addr
                 b"\x49\xC7\xC0\x01\x00\x00\x00"  # mov r8, 0x1
                 b"\x48\x8B\x01"  # mov rax, [rcx]
-                b"\x48\x8B\x80\x98\x04\x00\x00"  # mov rax, [rax+0x498]
+                b"\x48\x8B\x80\xA8\x04\x00\x00"  # mov rax, [rax+0x4A8]
                 b"\x49\x89\xC1"  # mov r9, rax
                 b"\xFF\xD0"  # call rax
 

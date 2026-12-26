@@ -82,10 +82,17 @@ def launch_instance(
     nickname: str, game_path: str,
     login_server: str | None = None,
     timeout_secs: int = 30,
+    game: str | None = None,
 ) -> int:
     """Launch one game instance, log in, and return the window handle.
 
-    Credentials are read from Credential Manager internally and never enter Python.
+    ``game`` selects the client: ``"wizard101"`` (default) or ``"pirate101"``.
+    ``game_path`` is that game's install (the directory holding ``Bin/``) and
+    ``login_server`` defaults to the game's live login host. Both clients are
+    logged in through memory -- Wizard101 via its command dispatcher, Pirate101
+    via its console command executor -- so credentials never reach the command
+    line, where ``/proc`` would expose them.
+    Credentials are read from the vault internally and never enter Python.
     This function blocks — call via ``asyncio.to_thread()``.
     """
     ...
@@ -94,10 +101,12 @@ def launch_instances(
     nicknames: list[str], game_path: str,
     login_server: str | None = None,
     timeout_secs: int = 30,
+    game: str | None = None,
 ) -> dict[str, int]:
     """Launch multiple game instances and return {nickname: window_handle}.
 
-    Credentials never enter Python.  Blocks — call via ``asyncio.to_thread()``.
+    See ``launch_instance`` for ``game``. Credentials never enter Python.
+    Blocks — call via ``asyncio.to_thread()``.
     """
     ...
 
@@ -106,5 +115,10 @@ def kill_instance(handle: int) -> bool:
     ...
 
 def get_wizard_handles() -> list[int]:
-    """Get all currently open Wizard101 window handles."""
+    """Get the main window handles of all running game clients (either game)."""
+    ...
+
+def get_game_handles(game: str | None = None) -> list[int]:
+    """Get the main window handles of the running clients of one game
+    (``"wizard101"`` by default, or ``"pirate101"``)."""
     ...

@@ -1,0 +1,92 @@
+name: Build AppImage
+
+# Built on ubuntu-22.04 deliberately: an AppImage only runs on glibc at least as
+# new as the one it was linked against, and 22.04 (glibc 2.35) is the oldest
+# still-supported baseline. Do not "upgrade" this runner to ubuntu-latest.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - dev-main
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Set up Python
+      run: uv python install
+
+    - name: Install dependencies
+      run: uv sync --group dev
+
+    # The xcb libraries are what Qt's X11 plugin loads; PyInstaller can only
+    # bundle the ones the runner has.
+    - name: Install xdotool and Qt's X11 libraries
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xdotool xvfb libxkbcommon-x11-0 libxcb-cursor0 \
+          libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+          libxcb-shape0 libxcb-util1 libxcb-xkb1
+
+    # zhol is not a declared dependency: it is a pyo3 extension built from its
+    # own repo. cargo produces libzhol.so; the Python import needs zhol.so.
+    - name: Build zhol
+      run: |
+        git clone --depth 1 https://github.com/Slackaduts/zhol zhol-src
+        cargo build --release --features python --manifest-path zhol-src/Cargo.toml
+        mkdir -p native
+        cp zhol-src/target/release/libzhol.so native/zhol.so
+
+    - name: Build kinif and wizlaunch
+      run: |
+        for crate in kinif wizlaunch; do
+          cargo build --release --lib --manifest-path "libs/$crate/Cargo.toml"
+          cp "libs/$crate/target/release/lib$crate.so" "native/$crate.so"
+        done
+
+    - name: Build wizpatch
+      run: cargo build --release --manifest-path libs/wizpatch/Cargo.toml
+
+    - name: Build the AppImage
+      env:
+        DEIMOS_NATIVE_DIR: ${{ github.workspace }}/native
+      run: uv run scripts/linux/appimage/build_appimage.sh
+
+    - name: Verify it starts
+      run: |
+        appimage="$(ls dist/Deimos-*-x86_64.AppImage)"
+        "$appimage" --appimage-extract >/dev/null
+        test -x squashfs-root/AppRun
+        test -x squashfs-root/usr/bin/Deimos
+        grep -q 'QT_QPA_PLATFORM' squashfs-root/AppRun
+        for so in zhol.so kinif.so wizlaunch.so; do
+          find squashfs-root -name "$so" | grep -q . || { echo "missing $so"; exit 1; }
+        done
+        # Comes with the graphics driver on a desktop, so it is not bundled.
+        sudo apt-get install -y libegl1 libgl1
+        # A missing module only shows at startup. Without a game Deimos waits
+        # for one, so still running when time runs out (124) is the good outcome.
+        # A mounted AppImage is read-only, so the extracted copy is too.
+        chmod -R a-w squashfs-root
+        code=0
+        xvfb-run -a timeout 40 squashfs-root/AppRun || code=$?
+        [ "$code" -eq 124 ] || { echo "Deimos exited with $code"; exit 1; }
+        echo "AppImage OK"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: Deimos-AppImage
+        path: dist/Deimos-*.AppImage

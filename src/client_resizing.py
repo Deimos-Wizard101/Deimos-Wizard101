@@ -3,9 +3,8 @@
 Pieces (Deimos runs out-of-process, but uses WizWalker's in-process asm hooks for
 the one thing cross-process can't do — forcing the render backbuffer):
 
-1. Window (ctypes): add a sizing border (WS_THICKFRAME) so the game window can be
-   drag-resized. (A fat WM_NCHITTEST grab zone would need a WndProc subclass, which
-   is process-local; the native border still works — grab right at the edge.)
+1. Window: enable WS_THICKFRAME through Win32 (inside Wine on Unix), and hook
+   the window procedure to supply resize hit tests and native sizing behavior.
 
 2. Backbuffer (WizWalker asm hook — wizsprinter ResolutionForcer): on resize, force
    the D3D backbuffer to the new client size so the render is crisp (not stretched)
@@ -26,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import sys
 from ctypes import wintypes
 
 from loguru import logger
@@ -44,19 +44,24 @@ except Exception:  # pragma: no cover
 RESIZE_MARGIN = 14  # px grab zone at the window edges
 
 # ---- Win32 (cross-process safe: GWL_STYLE, SetWindowPos, Get*Rect) ----
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-LONG_PTR = ctypes.c_longlong
+if sys.platform == "win32":
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    LONG_PTR = ctypes.c_longlong
 
-user32.GetWindowLongPtrW.restype = LONG_PTR
-user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.SetWindowLongPtrW.restype = LONG_PTR
-user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
-user32.SetWindowPos.restype = wintypes.BOOL
-user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-user32.AdjustWindowRectEx.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.GetWindowLongPtrW.restype = LONG_PTR
+    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetWindowLongPtrW.restype = LONG_PTR
+    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.AdjustWindowRectEx.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.IsWindow.argtypes = [wintypes.HWND]
+elif sys.platform == "darwin":
+    from wizwalker import _macos as _wm   # window geometry via CGWindowList
+else:
+    from wizwalker import _linux as _wm    # window geometry via xdotool
 
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
@@ -85,13 +90,24 @@ SWP_FRAMECHANGED = 0x0020
 
 # Stability ticks before acting on a new size (debounce drag -> final size).
 _STABLE_TICKS = 2
+_native_client_sizes: dict[int, tuple[int, int]] = {}
 
 
 def _client_size(hwnd: int):
-    r = wintypes.RECT()
-    if not user32.GetClientRect(hwnd, ctypes.byref(r)):
-        return None
-    return (r.right - r.left, r.bottom - r.top)
+    """(width, height) of the game's render area, cross-platform.
+
+    X11 geometry already describes the client area. On macOS, use Wine's
+    client rect to exclude the native frame and title bar.
+    """
+    if sys.platform == "win32":
+        r = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(r)):
+            return None
+        return (r.right - r.left, r.bottom - r.top)
+    if sys.platform == "darwin" and hwnd in _native_client_sizes:
+        return _native_client_sizes[hwnd]
+    rect = _wm.window_rect(hwnd)
+    return (rect[2], rect[3]) if rect else None
 
 
 def _style(hwnd: int, idx: int) -> int:
@@ -735,7 +751,7 @@ class ClientResizingManager:
                      | set(_borderless) | set(_native_views)):
             await self._teardown(hwnd)
 
-    async def teardown_client(self, hwnd: int):
+    async def teardown_client(self, hwnd: int, client=None):
         """Restore every hook for a SINGLE client (e.g. the GUI 'Unhook' button).
 
         MUST run while that client is still alive: ``client.close()`` rewrites the
@@ -758,3 +774,429 @@ class ClientResizingManager:
         self._shutdown = True
         self._enabled = False
         await self._teardown_all()
+
+
+if sys.platform != "win32":
+    class ClientResizingManager:  # noqa: F811
+        """Keep native window geometry, render size, and camera aspect in sync."""
+
+        def __init__(self):
+            self._enabled = False
+            self._forcers: dict[int, object] = {}     # hwnd -> ResolutionForcer
+            self._borders: dict[int, object] = {}
+            self._targets: dict[int, tuple] = {}       # hwnd -> saved window config
+            self._unconfigured: set[int] = set()
+            self._settling: set[int] = set()
+            self._apply_locks: dict[int, asyncio.Lock] = {}
+            self._sizes: dict[int, tuple] = {}
+            self._pending: dict[int, tuple] = {}
+            self._applied: set[int] = set()            # hwnd whose target res is applied
+            self._placed: set[int] = set()             # Mac placement already submitted
+            self._clients: dict[int, object] = {}      # hwnd -> client (for frustum restore)
+            self._keep_alive: set[int] = set()
+            self._install_locks: dict[int, asyncio.Lock] = {}
+            self._shutdown = False
+            self._retired_clients: dict[int, object] = {}
+
+        def drop_keep_alive(self, hwnd: int):
+            self._keep_alive.discard(hwnd)
+
+        @staticmethod
+        def _alive(hwnd: int) -> bool:
+            return bool(hwnd) and _wm.window_rect(hwnd) is not None
+
+        def _install_lock(self, hwnd: int) -> asyncio.Lock:
+            lock = self._install_locks.get(hwnd)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._install_locks[hwnd] = lock
+            return lock
+
+        async def _ensure_forcer(self, client, hwnd: int):
+            if ResolutionForcer is None or hwnd in self._forcers:
+                return
+            async with self._install_lock(hwnd):
+                if hwnd in self._forcers:
+                    return
+                try:
+                    forcer = ResolutionForcer(client)
+                    await forcer.install()
+                    self._forcers[hwnd] = forcer
+                    logger.debug(f"[client_resizing] resolution hook installed {hwnd:#x}")
+                except Exception as e:
+                    logger.opt(exception=e).warning(
+                        f"[client_resizing] resolution hook unavailable {hwnd:#x}"
+                    )
+
+        async def _ensure_border(self, client, hwnd):
+            if WindowResizeBorder is None or hwnd in self._borders:
+                return
+            async with self._install_lock(hwnd):
+                if hwnd not in self._borders:
+                    border = WindowResizeBorder(client, native=True)
+                    try:
+                        await border.install()
+                    except Exception:
+                        await border.uninstall()
+                        raise
+                    self._borders[hwnd] = border
+
+        async def _sync_native_window(self, hwnd):
+            border = self._borders.get(hwnd)
+            forcer = self._forcers[hwnd]
+            if border is not None and hasattr(border, 'native_window_handle'):
+                native_hwnd = await border.native_window_handle()
+                if native_hwnd:
+                    await forcer.bind_window(native_hwnd)
+            info = await self._forcers[hwnd].window_info()
+            if info is None:
+                return None
+            outer, client_rect, style = info
+            width = client_rect[2] - client_rect[0]
+            height = client_rect[3] - client_rect[1]
+            if width > 0 and height > 0:
+                _native_client_sizes[hwnd] = (width, height)
+            border = self._borders.get(hwnd)
+            if border is not None:
+                await border.update_rect(*outer, RESIZE_MARGIN)
+            return _native_client_sizes.get(hwnd)
+
+        @staticmethod
+        def _resolve_target(client):
+            """Saved window config from the client's account, resolved via its
+            account (player_gid -> vault nick), or None. Lets a MANUALLY-hooked client
+            pick up its config too, not just vault-launched ones (apply_account_window
+            only fires on launch). player_gid is set by _init_client_attrs after hook,
+            so this returns None until then and the tick retries."""
+            try:
+                import wizlaunch
+
+                gid = getattr(client, "player_gid", None)
+                if not gid:
+                    return None
+                nick = wizlaunch.get_nickname_by_gid(gid)
+                if not nick:
+                    return None
+                cfg = wizlaunch.get_window_config(nick)  # (x,y,w,h,res_w,res_h,locked,borderless)
+                if not cfg:
+                    return None
+                return tuple(cfg)
+            except Exception:
+                return None
+
+        async def _place_window(self, hwnd, target):
+            x, y, w, h = map(int, target[:4])
+            forcer = self._forcers.get(hwnd)
+            if forcer is not None and hasattr(forcer, 'place_window') and await forcer._manager_address():
+                # The mode-check hook may run before Wine has identified a HWND.
+                # Wait for that capture instead of sending an unserviceable command.
+                info = await forcer.window_info()
+                if info is None:
+                    return None
+                client_w, client_h = w, h
+                if sys.platform == "darwin":
+                    # CoreGraphics/saved layouts describe the outer frame; Wine
+                    # adds decorations to the client size passed to SetWindowPos.
+                    outer, client_rect, _ = info
+                    x += client_rect[0] - outer[0]
+                    y += client_rect[1] - outer[1]
+                    client_w = max(1, w - ((outer[2] - outer[0]) - (client_rect[2] - client_rect[0])))
+                    client_h = max(1, h - ((outer[3] - outer[1]) - (client_rect[3] - client_rect[1])))
+                await forcer.place_window(x, y, client_w, client_h)
+            else:
+                if sys.platform == "darwin":
+                    # Queue startup placement until Wine captures its HWND. This
+                    # uses the same path as later resizes, without Accessibility.
+                    return None
+                await asyncio.to_thread(_wm.set_window_geometry, hwnd, x, y, w, h)
+            # Accept a stable constrained size instead of waiting for an
+            # impossible client area (e.g. monitor height minus decorations).
+            previous = None
+            stable = 0
+            for _ in range(20):
+                rect = _wm.window_rect(hwnd)
+                if rect is None:
+                    return None
+                stable = stable + 1 if rect == previous else 1
+                if rect[2:] == (w, h) or stable >= _STABLE_TICKS:
+                    break
+                previous = rect
+                await asyncio.sleep(0.1)
+            return rect
+
+        def _defer_resize(self, hwnd, rect, target):
+            self._targets[hwnd] = (*rect, *target[4:])
+            self._applied.discard(hwnd)
+            self._settling.add(hwnd)
+            self._pending[hwnd] = (rect[2:], 0)
+
+        @staticmethod
+        def _render_size(target, size):
+            w, h = size
+            if target[6]:  # resolution locked to window size
+                return w, h
+            # Independent render quality may scale the image uniformly, but an
+            # independent aspect ratio stretches every HUD element and mouse hit.
+            scale = min(int(target[4]) / w, int(target[5]) / h)
+            return max(1, round(w * scale)), max(1, round(h * scale))
+
+        def _accept_client(self, client, hwnd):
+            if self._shutdown or self._retired_clients.get(hwnd) is client:
+                return False
+            current = self._clients.get(hwnd)
+            if current is not None and current is not client:
+                return False
+            self._clients[hwnd] = client
+            return True
+
+        async def _apply_target(self, client, hwnd: int):
+            async with self._apply_locks.setdefault(hwnd, asyncio.Lock()):
+                if not self._accept_client(client, hwnd):
+                    return
+                await self._apply_target_locked(client, hwnd)
+
+        async def _apply_target_locked(self, client, hwnd: int):
+            await self._ensure_forcer(client, hwnd)
+            if hwnd not in self._forcers:
+                return
+            await self._ensure_border(client, hwnd)
+            await self._sync_native_window(hwnd)
+            if hwnd in self._unconfigured:
+                saved = self._resolve_target(client)
+                if saved is not None:
+                    self._targets[hwnd] = saved
+                    self._unconfigured.discard(hwnd)
+                    self._applied.discard(hwnd)
+                    self._placed.discard(hwnd)
+            if hwnd in self._applied:
+                return
+            target = self._targets.get(hwnd)
+            if target is None:
+                target = self._resolve_target(client)
+                if target is None:
+                    rect = _wm.window_rect(hwnd)
+                    if rect is None:
+                        return
+                    # The feature switch also applies to manually started
+                    # clients without an account or saved layout.
+                    target = (*rect, *rect[2:], True, False)
+                    self._unconfigured.add(hwnd)
+                self._targets[hwnd] = target
+            forcer = self._forcers.get(hwnd)
+            if forcer is None or not await forcer._manager_address():
+                return
+            if sys.platform == "darwin" and hwnd in self._placed:
+                rect = _wm.window_rect(hwnd)
+            else:
+                rect = await self._place_window(hwnd, target)
+                if sys.platform == "darwin" and rect is not None:
+                    self._placed.add(hwnd)
+            if rect is None:
+                return
+            # Keep the accepted geometry, not the impossible saved request.
+            target = (*rect, *target[4:])
+            self._targets[hwnd] = target
+            await asyncio.sleep(0.05)
+            current = _wm.window_rect(hwnd)
+            if current is None:
+                return
+            if current != rect:
+                self._defer_resize(hwnd, current, target)
+                return
+            render_area = await self._sync_native_window(hwnd)
+            # X11 reports the new client area before Wine processes its
+            # configure event; using the previous Wine snapshot snaps back.
+            size = rect[2:] if sys.platform == "linux" else (render_area or rect[2:])
+            render_size = self._render_size(target, size)
+            if not await forcer.force(*render_size):
+                return
+            if not await forcer.wait_applied():
+                await forcer.release()
+                raise RuntimeError("Game did not apply the requested video mode")
+            if sys.platform == "darwin":
+                # A mode reset and SetWindowPos both generate Wine resize events.
+                # Feeding each result back into the other creates a resize loop.
+                # Release the override before restoring placement. Later manual
+                # resizes need a fresh backbuffer, but must not replay the saved layout.
+                await forcer.release()
+                await forcer.enable_sizing()
+                final_rect = await self._place_window(hwnd, target)
+            elif sys.platform == "linux":
+                # The game's mode apply can drop WS_THICKFRAME; re-enable
+                # resizing once before restoring placement.
+                await forcer.enable_sizing()
+                final_rect = await self._place_window(hwnd, target)
+            else:
+                # The game's mode apply can restore its old window geometry.
+                final_rect = await self._place_window(hwnd, target)
+            if final_rect is None:
+                return
+            if sys.platform != "darwin" and final_rect[2:] != rect[2:]:
+                await forcer.release()
+                self._defer_resize(hwnd, final_rect, target)
+                return
+            self._targets[hwnd] = (*final_rect, *target[4:])
+            self._applied.add(hwnd)
+            self._sizes[hwnd] = final_rect[2:]
+            logger.info(
+                f"[client_resizing] window {final_rect[2]}x{final_rect[3]}, "
+                f"render {render_size[0]}x{render_size[1]} for {hwnd:#x}"
+            )
+
+        async def _service_client(self, client, hwnd: int):
+            async with self._apply_locks.setdefault(hwnd, asyncio.Lock()):
+                if not self._accept_client(client, hwnd):
+                    return
+                await self._service_client_locked(client, hwnd)
+
+        async def _service_client_locked(self, client, hwnd: int):
+            try:
+                if hwnd in self._settling:
+                    rect = _wm.window_rect(hwnd)
+                    if rect is None:
+                        return
+                    previous, ticks = self._pending.get(hwnd, (None, 0))
+                    ticks = ticks + 1 if previous == rect[2:] else 1
+                    self._pending[hwnd] = (rect[2:], ticks)
+                    self._targets[hwnd] = (*rect, *self._targets[hwnd][4:])
+                    if ticks < _STABLE_TICKS:
+                        await self._sync_native_window(hwnd)
+                        return
+                    self._settling.discard(hwnd)
+                    self._pending.pop(hwnd, None)
+                if hwnd in self._applied:
+                    rect = _wm.window_rect(hwnd)
+                    if rect and rect[2:] != self._sizes.get(hwnd):
+                        # A user resize supersedes any account layout that only
+                        # becomes available after the client finishes logging in.
+                        self._unconfigured.discard(hwnd)
+                        previous, ticks = self._pending.get(hwnd, (None, 0))
+                        ticks = ticks + 1 if previous == rect[2:] else 1
+                        self._pending[hwnd] = (rect[2:], ticks)
+                        if ticks >= _STABLE_TICKS:
+                            self._targets[hwnd] = (*rect, *self._targets[hwnd][4:])
+                            self._applied.discard(hwnd)
+                            self._pending.pop(hwnd, None)
+                    else:
+                        self._pending.pop(hwnd, None)
+                await self._apply_target_locked(client, hwnd)
+                if hwnd in self._applied:
+                    await correct_aspect(client, hwnd)
+            except Exception as e:
+                if self._alive(hwnd):
+                    logger.opt(exception=e).debug(f"[client_resizing] service tick error {hwnd:#x}")
+
+        async def tick(self, clients, enabled: bool):
+            if self._shutdown:
+                return
+            if not enabled:
+                if self._enabled:
+                    self._enabled = False
+                    await self._teardown_all()
+                return
+            self._enabled = True
+
+            live_pairs = [
+                (c, getattr(c, "window_handle", 0))
+                for c in clients
+                if self._alive(getattr(c, "window_handle", 0))
+            ]
+            live = {hwnd for _, hwnd in live_pairs}
+            if live_pairs:
+                await asyncio.gather(
+                    *(self._service_client(c, h) for c, h in live_pairs)
+                )
+            for hwnd in list(self._keep_alive):
+                if not self._alive(hwnd):
+                    self._keep_alive.discard(hwnd)
+            for hwnd in (set(self._forcers) | set(self._borders)
+                         | set(self._targets) | set(_native_views)):
+                if hwnd not in live and hwnd not in self._keep_alive:
+                    await self._teardown(hwnd)
+
+        async def apply_account_window(self, client, hwnd: int, x: int, y: int, w: int, h: int,
+                                       res_w: int, res_h: int, locked: bool,
+                                       borderless: bool = False) -> bool:
+            """Apply native placement at launch, then the mode once rendering is ready."""
+            if not self._alive(hwnd):
+                return False
+            target = (int(x), int(y), int(w), int(h), int(res_w), int(res_h),
+                      bool(locked), bool(borderless))
+            if min(target[2:6]) <= 0:
+                raise ValueError("Window and render dimensions must be positive")
+            async with self._apply_locks.setdefault(hwnd, asyncio.Lock()):
+                if not self._accept_client(client, hwnd):
+                    return False
+                self._targets[hwnd] = target
+                self._placed.discard(hwnd)
+                self._unconfigured.discard(hwnd)
+                self._settling.discard(hwnd)
+                self._applied.discard(hwnd)
+                self._keep_alive.add(hwnd)
+                if sys.platform == "darwin":
+                    await self._apply_target_locked(client, hwnd)
+                    return True  # accepted; ticks finish placement once Wine is ready
+                rect = await self._place_window(hwnd, target)
+                if rect is None:
+                    return False
+                await self._apply_target_locked(client, hwnd)
+                return True
+
+        async def _teardown(self, hwnd: int):
+            # Unhook must not free the control block during a pending mode apply.
+            lock = self._apply_locks.setdefault(hwnd, asyncio.Lock())
+            async with lock:
+                await self._teardown_locked(hwnd)
+            # Keep the lock: waiters may still hold a reference to it.
+
+        async def _teardown_locked(self, hwnd: int):
+            border = self._borders.pop(hwnd, None)
+            if border is not None:
+                await border.uninstall()
+            # Restore the camera frustum, while the client is still alive.
+            client = self._clients.pop(hwnd, None)
+            if client is not None and self._alive(hwnd):
+                try:
+                    await restore_aspect(client, hwnd)
+                except Exception as e:
+                    logger.opt(exception=e).debug(
+                        f"[client_resizing] frustum restore failed {hwnd:#x}"
+                    )
+            forcer = self._forcers.pop(hwnd, None)
+            if forcer is not None:
+                try:
+                    await forcer.release()
+                    await forcer.uninstall()
+                except Exception:
+                    pass
+            self._targets.pop(hwnd, None)
+            self._settling.discard(hwnd)
+            self._unconfigured.discard(hwnd)
+            self._applied.discard(hwnd)
+            self._placed.discard(hwnd)
+            self._sizes.pop(hwnd, None)
+            _native_client_sizes.pop(hwnd, None)
+            self._pending.pop(hwnd, None)
+            _native_views.pop(hwnd, None)
+            lk = self._install_locks.get(hwnd)
+            if lk is not None and not lk.locked():
+                self._install_locks.pop(hwnd, None)
+
+        async def _teardown_all(self):
+            for hwnd in (set(self._forcers) | set(self._borders)
+                         | set(self._targets) | set(_native_views)):
+                await self._teardown(hwnd)
+
+        async def teardown_client(self, hwnd: int, client=None):
+            # A tick may already have captured this client before GUI removal.
+            # Retire it before waiting, so queued work cannot re-arm freed caves.
+            client = client if client is not None else self._clients.get(hwnd)
+            if client is not None:
+                self._retired_clients[hwnd] = client
+            self.drop_keep_alive(hwnd)
+            await self._teardown(hwnd)
+
+        async def shutdown(self):
+            self._shutdown = True
+            self._enabled = False
+            await self._teardown_all()
