@@ -1,4 +1,5 @@
 pub mod errors;
+pub mod game;
 pub mod metadata;
 
 // Windows retains its native implementations; Linux/macOS launch through Wine.

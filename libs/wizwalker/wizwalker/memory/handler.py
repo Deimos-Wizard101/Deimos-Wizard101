@@ -267,8 +267,8 @@ class HookHandler(MemoryReader):
                 logger.debug(
                     f"Rewriting bytes {self._original_autobot_bytes} to autobot"
                 )
-                await self.write_bytes(
-                    self._autobot_address, self._original_autobot_bytes
+                await self.replace_instructions(
+                    [(self._autobot_address, self._original_autobot_bytes)]
                 )
 
     async def _allocate_autobot_bytes(self, size: int) -> int:
@@ -351,7 +351,7 @@ class HookHandler(MemoryReader):
         rel = tramp_addr - (mua + 5)
         hijack = b"\xE9" + struct.pack("<i", rel) + b"\x90" * 5
         try:
-            await self.write_bytes(mua, hijack)
+            await self.replace_instructions([(mua, hijack)])
             for _ in range(400):  # up to ~2s at 5 ms
                 await asyncio.sleep(0.005)
                 if (await self.read_bytes(done, 1))[0] == 1:
@@ -359,7 +359,7 @@ class HookHandler(MemoryReader):
             else:
                 logger.warning("start_thread: shellcode did not run within timeout")
         finally:
-            await self.write_bytes(mua, orig)
+            await self.replace_instructions([(mua, orig)])
 
     async def close(self):
         for hook in self._active_hooks.values():

@@ -39,3 +39,8 @@ SprintyClient (Client extension):
 SprintyCombat (Implementation of a CombatHandler):
     - CombatConfigProvider to parse a config file
     - Full CombatHandler with some logic
+
+pirate_combat (Pirate101 auto combat, needs the ``pirate`` extra):
+    - PirateAutoCombat gives every unit its best order each turn
+    - playstyle to parse the text that says what each unit should do
+    - tactics to score the orders a unit could get

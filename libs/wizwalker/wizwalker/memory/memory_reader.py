@@ -3,6 +3,7 @@ import functools
 import regex
 import struct
 import sys
+import time
 from typing import Any, Union
 
 import pefile
@@ -10,6 +11,7 @@ import pymem
 import pymem.exception
 import pymem.process
 import pymem.ressources.structure
+from loguru import logger
 
 from wizwalker import (
     AddressOutOfRange,
@@ -33,6 +35,9 @@ class MemoryReader:
     """
     Represents anything that needs to read/write from/to memory
     """
+
+    # Seconds to wait for threads to leave code being patched before writing anyway
+    PAUSE_TIMEOUT = 1.0
 
     def __init__(self, process: pymem.Pymem):
         self.process = process
@@ -402,11 +407,12 @@ class MemoryReader:
         ignores an external write to already-translated code, so a plain write_bytes
         to a hook site never fires. zhol.write_code performs the
         VirtualProtect(RW) -> write -> VirtualProtect(RX) -> FlushInstructionCache
-        sequence as guest code via the one-shot RPC. On Windows/Linux this is an
-        ordinary memory write.
+        sequence as guest code via the one-shot RPC. On Linux the game is paused
+        for the write (see replace_instructions); on Windows this is an ordinary
+        memory write.
         """
         if sys.platform != "darwin":
-            await self.write_bytes(address, value)
+            await self.replace_instructions([(address, value)])
             return
         # If a batch is open on the owning hook handler, defer this write into it so
         # a whole burst of installs flushes in one RPC (see HookHandler flush).
@@ -418,6 +424,45 @@ class MemoryReader:
         await self.run_in_executor(
             self.process.process_handle.write_code, address, value
         )
+
+    async def replace_instructions(self, patches: list[tuple[int, bytes]]):
+        """
+        Write (address, bytes) patches over code the game may be executing.
+
+        A thread partway through replaced instructions resumes in the middle of
+        the new ones and crashes the client. On Linux zhol can pause the game and
+        report where each thread is, so the patches are applied together while no
+        thread is inside any of them. Elsewhere they are plain writes: Windows goes
+        through pymem, which has no equivalent, and pausing on macOS would block
+        the in-game call that code writes depend on there.
+        """
+        if sys.platform != "linux":
+            for address, value in patches:
+                await self.write_bytes(address, value)
+            return
+        process = self.process.process_handle
+        deadline = time.monotonic() + self.PAUSE_TIMEOUT
+        # No await until the game is resumed, except write_bytes, which never
+        # yields: nothing else may run against a paused client.
+        try:
+            while True:
+                process.suspend()
+                inside = any(
+                    address <= ip < address + len(value)
+                    for ip in process.instruction_pointers()
+                    for address, value in patches
+                )
+                if not inside:
+                    break
+                if time.monotonic() >= deadline:
+                    logger.warning("A game thread would not leave the code being patched")
+                    break
+                process.resume()
+                time.sleep(0.001)
+            for address, value in patches:
+                await self.write_bytes(address, value)
+        finally:
+            process.resume()
 
     async def allocate_near(self, size: int, near: int) -> int:
         """

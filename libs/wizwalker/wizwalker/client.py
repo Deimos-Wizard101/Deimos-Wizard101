@@ -717,8 +717,7 @@ class Client:
         await self._teleport_helper.write_position(xyz)
         await self._teleport_helper.write_should_update(True)
 
-        for je in jes:
-            await self.hook_handler.write_bytes(je, b"\x90" * 6)
+        await self.hook_handler.replace_instructions([(je, b"\x90" * 6) for je in jes])
 
         if purge_on_after_unuser_fixer:
             timed_out = False
@@ -745,8 +744,9 @@ class Client:
             # additionally means should_update must be cleared by hand.
             if timed_out or sys.platform != "win32":
                 movement_teleport_hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
-                for je, old_bytes in zip(jes, movement_teleport_hook._old_jes_bytes):
-                    await self.hook_handler.write_bytes(je, old_bytes)
+                await self.hook_handler.replace_instructions(
+                    list(zip(jes, movement_teleport_hook._old_jes_bytes))
+                )
             if timed_out:
                 await self._teleport_helper.write_should_update(False)
 
