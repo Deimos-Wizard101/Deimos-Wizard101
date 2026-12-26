@@ -432,10 +432,16 @@ class MemoryReader:
         A thread partway through replaced instructions resumes in the middle of
         the new ones and crashes the client. On Linux zhol can pause the game and
         report where each thread is, so the patches are applied together while no
-        thread is inside any of them. Elsewhere they are plain writes: Windows goes
-        through pymem, which has no equivalent, and pausing on macOS would block
-        the in-game call that code writes depend on there.
+        thread is inside any of them. Pausing on macOS would block the in-game call
+        that code writes depend on there, and Windows goes through pymem, which has
+        no equivalent.
         """
+        if sys.platform == "darwin":
+            await self.run_in_executor(
+                self.process.process_handle.write_code_batch,
+                [(address, bytes(value)) for address, value in patches],
+            )
+            return
         if sys.platform != "linux":
             for address, value in patches:
                 await self.write_bytes(address, value)
