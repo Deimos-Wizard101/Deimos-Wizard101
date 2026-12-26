@@ -5,14 +5,13 @@ name: Build AppImage
 # still-supported baseline. Do not "upgrade" this runner to ubuntu-latest.
 on:
   workflow_dispatch:
+  workflow_call:
+  pull_request:
+    branches:
+      - dev-main
   push:
     branches:
-      - main
       - dev-main
-
-concurrency:
-  group: appimage-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   appimage:
@@ -85,8 +84,12 @@ jobs:
         [ "$code" -eq 124 ] || { echo "Deimos exited with $code"; exit 1; }
         echo "AppImage OK"
 
+    # The self-updater refuses a download that does not match this.
+    - name: Generate checksum
+      run: cd dist && for f in Deimos-*.AppImage; do sha256sum "$f" > "$f.sha256"; done
+
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: Deimos-AppImage
-        path: dist/Deimos-*.AppImage
+        path: dist/Deimos-*.AppImage*

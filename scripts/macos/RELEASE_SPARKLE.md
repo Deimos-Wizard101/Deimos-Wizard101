@@ -83,6 +83,8 @@ Set up that environment first with `python3.13 scripts/macos/run.py --setup`
 `scripts/macos/build_app.sh` remains a wrapper around `build_app.py`; it accepts
 `SU_PUBLIC_ED_KEY`, `SPARKLE_DIR`, `DEIMOS_VERSION`, and `PYO3_PYTHON` as before.
 
-For an actual release, zip the final signed/notarized app with `ditto`, sign the
-archive using Sparkle's production key, then publish it with its appcast. Never
-publish the local test app or feed. See [Sparkle's update documentation](https://sparkle-project.org/documentation/).
+Releases are built by `.github/workflows/release.yml`. `package_release.py` zips
+the app and writes an `appcast.xml` signed with the `SPARKLE_PRIVATE_KEY` repository
+secret; both are attached to the GitHub release, where installed apps look for the
+newest `appcast.xml`. Keep that key: apps only accept updates signed with the one
+they shipped with. Never publish the local test app or feed. See [Sparkle's update documentation](https://sparkle-project.org/documentation/).

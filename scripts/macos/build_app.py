@@ -75,7 +75,7 @@ def build_app(output, info, sparkle, identity='-'):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--public-key', default=os.environ.get('SU_PUBLIC_ED_KEY'), required=not os.environ.get('SU_PUBLIC_ED_KEY'))
-    parser.add_argument('--feed-url', default='https://raw.githubusercontent.com/Deimos-Wizard101/Deimos-Wizard101/main/appcast.xml')
+    parser.add_argument('--feed-url', default='https://github.com/Deimos-Wizard101/Deimos-Wizard101/releases/latest/download/appcast.xml')
     parser.add_argument('--version', default=os.environ.get('DEIMOS_VERSION'))
     parser.add_argument('--output', type=Path, default=ROOT / 'scripts/macos/target')
     parser.add_argument('--sparkle-dir', default=os.environ.get('SPARKLE_DIR'))

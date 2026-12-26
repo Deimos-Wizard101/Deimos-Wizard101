@@ -10,10 +10,13 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'macos'))
 from build_app import build_app, bundle_info
 from collect_wizwalker import collect_wizwalker
 from bundle_tools import check_portable, TEST_ID
+import package_release
 from test_updates import appcast, update_confirmed, SPARKLE_NS
 
 
@@ -89,6 +92,20 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(enclosure.get('url'), 'http://localhost:8123/Deimos-1.1.zip')
         self.assertEqual(enclosure.get(f'{{{SPARKLE_NS}}}edSignature'), 'signed-data==')
         self.assertEqual(enclosure.get('length'), '123')
+
+    def test_release_appcast_verifies_against_the_bundled_key(self):
+        with TemporaryDirectory() as directory:
+            archive = Path(directory) / 'Deimos-3.15.0-macos-arm64.zip'
+            archive.write_bytes(b'app')
+            key = package_release.private_key(self.key)
+            tree = ET.fromstring(package_release.appcast('3.15.0', archive, key))
+            enclosure = tree.find('channel/item/enclosure')
+            self.assertEqual(enclosure.get('url'), 'https://github.com/Deimos-Wizard101/Deimos-Wizard101/'
+                             'releases/download/v3.15.0/Deimos-3.15.0-macos-arm64.zip')
+            signature = base64.b64decode(enclosure.get(f'{{{SPARKLE_NS}}}edSignature'))
+            shipped = base64.b64decode(bundle_info('3.15.0', package_release.public_key(key),
+                                                   'https://example.com/appcast.xml')['SUPublicEDKey'])
+            Ed25519PublicKey.from_public_bytes(shipped).verify(signature, b'app')
 
     def test_replacement_without_relaunch_is_not_success(self):
         with TemporaryDirectory() as directory:
