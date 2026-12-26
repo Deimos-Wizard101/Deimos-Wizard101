@@ -1,25 +1,9 @@
-__pycache__/
-*.pyc
-logs/
-Deimos-Testconfig.ini
-venv
-*.exe
-testbot.txt
-*.spec
-!Deimos.spec
-!Deimos-linux.spec
-!scripts/macos/Deimos-macos.spec
-build/
-dist/
-*.env
-.secret/*
-.secret
-.secrets
-*.lock
-!/flake.lock
-!/scripts/macos/launcher/Cargo.lock
-!.gitignore
+/target
+# Nix build symlink
+/result
+# Cargo.lock is committed: wizpatch ships as a binary, so a pinned lockfile
+# gives reproducible builds (and the Nix flake needs it tracked).
 .*
-target/
-type_dumps/
-/Deimos/
+!.gitignore
+!.github
+wizard101/
