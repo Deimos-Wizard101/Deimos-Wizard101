@@ -1794,12 +1794,18 @@ async def main():
             quester = make(pc, enemy_names)
             tokens = getattr(quester, "quester", quester).tokens
             failures = 0
+            denied = False
             while pc.hooked:
                 try:
                     if pc not in pirate_opening_chests and pc not in pirate_getting_wisps:
                         await quester.tick()
                         (pirate_off_wheel.add if tokens.busy else pirate_off_wheel.discard)(pc)
                     failures = 0
+                except PermissionError as e:
+                    # Key presses stay blocked until the user allows them.
+                    if not denied:
+                        denied = True
+                        logger.error(f"Pirate101 {what} cannot press keys for '{pc.title}': {e}")
                 except Exception as e:
                     # Reads fail for a moment on every zone change.
                     failures += 1
