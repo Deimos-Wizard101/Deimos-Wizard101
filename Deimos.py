@@ -64,11 +64,10 @@ from src.pirate_potions import PiratePotionDrinker
 from src.pirate_sigil import PirateSigilFarmer
 from src.settings_manager import DeimosSettings
 from src import app_dirs
-from src.game_install import configure_game_install
+from src.game_install import configure_game_install, configure_pirate_game
 from piratepacer import GAME_ID as PIRATE_GAME_ID, GAME_NAME as PIRATE_GAME_NAME
 from piratepacer.client import PirateClient
 from piratepacer.install import (
-    configure_pirate_install,
     ensure_freecam_bindings,
     find_pirate_install,
 )
@@ -436,7 +435,7 @@ async def _check_for_updates(manual: bool = False):
     if updater.is_newer(info.version, tool_version):
         if not info.exe_url:
             logger.warning(
-                f"v{info.version} is available but has no downloadable exe asset."
+                f"v{info.version} is available but has no download for this platform."
             )
             if manual:
                 gui_send_queue.put(
@@ -4536,7 +4535,7 @@ async def main():
                                     "Pirate101 install not found; set its path in the Launcher settings."
                                 )
                                 continue
-                            pirate_path = str(configure_pirate_install(install))
+                            pirate_path = str(configure_pirate_game(install))
                             already_managed = _build_hooked_clients_info()["active_accounts"]
                             nicknames = [n for n in nicknames if n not in already_managed]
                             if not nicknames:
@@ -4763,7 +4762,7 @@ async def main():
                                     )
                                     if install is None:
                                         raise RuntimeError("Pirate101 install not found")
-                                    pirate_path = str(configure_pirate_install(install))
+                                    pirate_path = str(configure_pirate_game(install))
                                     prepare_pirate_freecam(install)
                                     await asyncio.sleep(1)
                                     new_handle = await asyncio.to_thread(
@@ -4806,7 +4805,7 @@ async def main():
                             _send_hooked_clients_update()
                             # Relaunch via wizlaunch (credentials stay in Rust)
                             try:
-                                game_path = str(utils.get_wiz_install())
+                                game_path = str(configure_game_install(utils.get_wiz_install()))
                                 await asyncio.sleep(1)
                                 new_handle = await asyncio.to_thread(
                                     wizlaunch.launch_instance, nickname, game_path

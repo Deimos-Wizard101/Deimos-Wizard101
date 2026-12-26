@@ -18,10 +18,15 @@ class GameInstallTests(unittest.TestCase):
         self.runner = self.app / "Contents/SharedSupport/wizard101/bin/wine"
         self.runner.parent.mkdir(parents=True)
         self.runner.touch(mode=0o755)
+        self.pirate_app = self.root / "Applications/Pirate101.app"
+        self.pirate_runner = self.pirate_app / "Contents/SharedSupport/pirate101/bin/wine"
+        self.pirate_runner.parent.mkdir(parents=True)
+        self.pirate_runner.touch(mode=0o755)
+        self.apps = {"wizard101": self.app, "pirate101": self.pirate_app}
         for context in (patch.dict(os.environ, {}, clear=True),
                         patch.object(game_install.sys, "platform", "darwin"),
                         patch.object(Path, "home", return_value=self.home),
-                        patch.object(game_install, "_mac_apps", side_effect=lambda: iter([self.app])),
+                        patch.object(game_install, "_mac_apps", side_effect=lambda name="wizard101": iter([self.apps[name]])),
                         patch.dict(game_install._configured_env, {}, clear=True)):
             context.start()
             self.addCleanup(context.stop)
@@ -40,6 +45,22 @@ class GameInstallTests(unittest.TestCase):
         self.assertEqual(os.environ["WIZLAUNCH_WINE"], str(self.runner))
         self.assertEqual(os.environ["WIZLAUNCH_PREFIX"], str(prefix))
         self.assertEqual(os.environ["CX_BOTTLE_PATH"], str(prefix.parent))
+
+    def test_each_game_uses_its_own_runtime(self):
+        support = self.home / "Library/Application Support"
+        game = self.install(support / "Wizard101/Bottles/wizard101")
+        pirate_prefix = support / "Pirate101/Bottles/pirate101_64"
+        pirate = pirate_prefix / "drive_c/ProgramData/KingsIsle Entertainment/Pirate101"
+        (pirate / "Bin").mkdir(parents=True)
+        (pirate / "Bin/Pirate.exe").touch()
+        game_install.configure_game_install(game)
+        self.assertEqual(game_install.configure_pirate_game(pirate), pirate)
+        self.assertEqual(os.environ["WIZLAUNCH_WINE"], str(self.pirate_runner))
+        self.assertEqual(os.environ["WIZLAUNCH_PREFIX"], str(pirate_prefix))
+        self.assertEqual(os.environ["CX_BOTTLE"], "pirate101_64")
+        game_install.configure_game_install(game)
+        self.assertEqual(os.environ["WIZLAUNCH_WINE"], str(self.runner))
+        self.assertEqual(os.environ["CX_BOTTLE"], "wizard101")
 
     def test_official_user_bottle_is_preferred_to_bundled_template(self):
         game = self.install(self.home / "Library/Application Support/Wizard101/Bottles/wizard101")
