@@ -1085,7 +1085,7 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         self.set_cursor_pos = (set_cursor_pos, await self.read_bytes(set_cursor_pos, 6))
 
         # ret + 5 noops
-        await self.write_bytes(set_cursor_pos, b"\xC3" + (b"\x90" * 5))
+        await self.replace_instructions([(set_cursor_pos, b"\xC3" + (b"\x90" * 5))])
 
     async def set_mouse_pos_addr(self):
         if not self._is_cached("mouse_pos_addr"):
@@ -1135,7 +1135,7 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
 
         if self.set_cursor_pos:
             set_cursor_pos, set_cursor_pos_bytes = self.set_cursor_pos
-            await self.write_bytes(set_cursor_pos, set_cursor_pos_bytes)
+            await self.replace_instructions([(set_cursor_pos, set_cursor_pos_bytes)])
 
 
 class ChatHook(SimpleHook):
