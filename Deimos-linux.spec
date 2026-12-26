@@ -51,12 +51,14 @@ for _so in ('zhol.so', 'kinif.so', 'wizlaunch.so'):
         )
 
 # wizpatch is a normal Linux binary here (no .exe), used by "verify files before
-# launch". Optional: the feature no-ops without it.
+# launch".
 _wizpatch = os.path.join('libs', 'wizpatch', 'target', 'release', 'wizpatch')
-if os.path.exists(_wizpatch):
-    datas += [(_wizpatch, '.')]
-else:
-    print(f"WARNING: {_wizpatch} not found; file patching unavailable in this build.")
+if not os.path.exists(_wizpatch):
+    raise SystemExit(
+        f"{_wizpatch} not found. Build it first: "
+        "cargo build --release --manifest-path libs/wizpatch/Cargo.toml"
+    )
+datas += [(_wizpatch, '.')]
 
 a = Analysis(
     ['Deimos.py'],
