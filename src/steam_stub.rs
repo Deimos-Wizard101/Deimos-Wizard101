@@ -28,7 +28,7 @@ pub fn ensure_steam_ready(_timeout_secs: u64) -> Result<(), VaultError> {
     ))
 }
 
-pub fn ensure_steam_appid(_game_path: &str) -> Result<(), VaultError> {
+pub fn ensure_steam_appid(_game_path: &str, _app_id: &str) -> Result<(), VaultError> {
     Err(VaultError::SteamUnavailable(
         "Steam is not supported on this platform".into(),
     ))

@@ -1,4 +1,4 @@
-use crate::{credential_store, credui, errors::VaultError, launcher, login, metadata, steam};
+use crate::{credential_store, credui, errors::VaultError, game, launcher, login, metadata, steam};
 use pyo3::prelude::*;
 use std::collections::HashMap;
 
@@ -159,12 +159,12 @@ fn configured_steam(nickname: &str) -> Result<bool, VaultError> {
     )))
 }
 
-fn login_handle(handle: isize, username: &str, password: &str) -> Result<isize, VaultError> {
+fn login_handle(handle: isize, username: &str, password: &str, game: &game::Game) -> Result<isize, VaultError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let pid = launcher::get_window_pid(handle);
     #[cfg(target_os = "macos")]
     eprintln!("wizlaunch: paired game PID {pid}; starting native login");
-    let result = login::login_to_instance(handle, username, password);
+    let result = login::login_to_instance(handle, username, password, game);
     launcher::enable_window(handle, true);
     result?;
     #[cfg(target_os = "macos")]
@@ -178,38 +178,40 @@ fn login_handle(handle: isize, username: &str, password: &str) -> Result<isize, 
 }
 
 #[pyfunction]
-#[pyo3(signature = (nickname, game_path, login_server=None, timeout_secs=30))]
+#[pyo3(signature = (nickname, game_path, login_server=None, timeout_secs=30, game=None))]
 fn launch_instance(
     py: Python<'_>,
     nickname: String,
     game_path: String,
     login_server: Option<String>,
     timeout_secs: u64,
+    game: Option<String>,
 ) -> PyResult<isize> {
-    let login_server = login_server.unwrap_or_else(|| "login.us.wizard101.com:12000".to_string());
+    let game = game::resolve(game.as_deref())?;
+    let login_server = login_server.unwrap_or_else(|| game.default_login_server.to_string());
     let steam = configured_steam(&nickname)?;
     py.allow_threads(|| {
         if steam {
             steam::ensure_steam_ready(steam::STEAM_LOGIN_TIMEOUT_SECS)?;
-            steam::ensure_steam_appid(&game_path)?;
+            steam::ensure_steam_appid(&game_path, game.steam_app_id)?;
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let before: std::collections::HashSet<isize> =
-            launcher::get_wizard_handles().into_iter().collect();
+            launcher::get_game_handles(game).into_iter().collect();
 
-        let _pid = launcher::launch_game(&game_path, &login_server, steam)?;
+        let _pid = launcher::launch_game(&game_path, &login_server, steam, game)?;
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let handle = launcher::wait_for_launch_handle(_pid, timeout_secs)?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let handle = launcher::wait_for_new_handle(&before, timeout_secs)?;
+        let handle = launcher::wait_for_new_handle(&before, timeout_secs, game)?;
 
         launcher::enable_window(handle, false);
         std::thread::sleep(std::time::Duration::from_secs(2));
 
         let (username, password) = credential_store::read_credential(&nickname)?;
-        let handle = login_handle(handle, &username, &password)?;
+        let handle = login_handle(handle, &username, &password, game)?;
 
         Ok::<isize, VaultError>(handle)
     })
@@ -217,15 +219,17 @@ fn launch_instance(
 }
 
 #[pyfunction]
-#[pyo3(signature = (nicknames, game_path, login_server=None, timeout_secs=30))]
+#[pyo3(signature = (nicknames, game_path, login_server=None, timeout_secs=30, game=None))]
 fn launch_instances(
     py: Python<'_>,
     nicknames: Vec<String>,
     game_path: String,
     login_server: Option<String>,
     timeout_secs: u64,
+    game: Option<String>,
 ) -> PyResult<HashMap<String, isize>> {
-    let login_server = login_server.unwrap_or_else(|| "login.us.wizard101.com:12000".to_string());
+    let game = game::resolve(game.as_deref())?;
+    let login_server = login_server.unwrap_or_else(|| game.default_login_server.to_string());
     // Resolve per-account Steam mode up front so we can prepare Steam once.
     let mut steam_flags: Vec<bool> = Vec::with_capacity(nicknames.len());
     for nickname in &nicknames {
@@ -235,11 +239,11 @@ fn launch_instances(
     py.allow_threads(|| {
         if any_steam {
             steam::ensure_steam_ready(steam::STEAM_LOGIN_TIMEOUT_SECS)?;
-            steam::ensure_steam_appid(&game_path)?;
+            steam::ensure_steam_appid(&game_path, game.steam_app_id)?;
         }
 
         let mut known: std::collections::HashSet<isize> =
-            launcher::get_wizard_handles().into_iter().collect();
+            launcher::get_game_handles(game).into_iter().collect();
 
         // Spawn every client before waiting so mixed Steam/non-Steam batches load
         // in parallel. Windows pairs by process ID; Wine's launch identity
@@ -248,7 +252,7 @@ fn launch_instances(
         let mut spawn_order: Vec<String> = Vec::with_capacity(nicknames.len());
         let mut spawn_error = None;
         for (nickname, &steam) in nicknames.iter().zip(steam_flags.iter()) {
-            match launcher::launch_game(&game_path, &login_server, steam) {
+            match launcher::launch_game(&game_path, &login_server, steam, game) {
                 Ok(pid) => {
                     pid_to_nick.insert(pid, nickname.clone());
                     spawn_order.push(nickname.clone());
@@ -271,7 +275,7 @@ fn launch_instances(
         let mut leftover_handles: Vec<isize> = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         while handle_for_nick.len() < want && std::time::Instant::now() < deadline {
-            for h in launcher::get_wizard_handles() {
+            for h in launcher::get_game_handles(game) {
                 if known.contains(&h) {
                     continue; // already seen (pre-existing or handled)
                 }
@@ -328,7 +332,7 @@ fn launch_instances(
             return Err(VaultError::LaunchTimeout(format!(
                 "No matching game windows for: {}. Detected game PIDs: {:?}. Check Proton/Wine startup output.",
                 pid_to_nick.values().cloned().collect::<Vec<_>>().join(", "),
-                launcher::get_wizard_handles().into_iter()
+                launcher::get_game_handles(game).into_iter()
                     .map(launcher::get_window_pid).collect::<Vec<_>>()
             )));
         }
@@ -344,7 +348,7 @@ fn launch_instances(
         let mut results = HashMap::new();
         for (nickname, handle) in handle_for_nick {
             let (username, password) = credential_store::read_credential(&nickname)?;
-            let handle = login_handle(handle, &username, &password)?;
+            let handle = login_handle(handle, &username, &password, game)?;
             results.insert(nickname, handle);
         }
 
@@ -366,11 +370,19 @@ fn get_wizard_handles() -> PyResult<Vec<isize>> {
     Ok(launcher::get_wizard_handles())
 }
 
+/// Main window handles of the running clients of `game` ("wizard101" or "pirate101").
+#[pyfunction]
+#[pyo3(signature = (game=None))]
+fn get_game_handles(game: Option<String>) -> PyResult<Vec<isize>> {
+    let game = game::resolve(game.as_deref())?;
+    Ok(launcher::get_game_handles(game))
+}
+
 // ── Module ─────────────────────────────────────────────────────────
 
 #[pymodule]
 pub fn wizlaunch(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.3.1")?;  // 0.3.1: spawn all clients up front (mixed Steam modes no longer serialize); pair windows to accounts by PID
+    m.add("__version__", "0.5.0")?;  // 0.5.0: `game=` selects Wizard101 (default) or Pirate101; both log in through memory
     m.add_function(wrap_pyfunction!(prompt_save_account, m)?)?;
     m.add_function(wrap_pyfunction!(save_account, m)?)?;
     m.add_function(wrap_pyfunction!(delete_account, m)?)?;
@@ -390,5 +402,6 @@ pub fn wizlaunch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch_instances, m)?)?;
     m.add_function(wrap_pyfunction!(kill_instance, m)?)?;
     m.add_function(wrap_pyfunction!(get_wizard_handles, m)?)?;
+    m.add_function(wrap_pyfunction!(get_game_handles, m)?)?;
     Ok(())
 }

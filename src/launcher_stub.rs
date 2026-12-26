@@ -4,18 +4,28 @@
 use std::collections::HashSet;
 
 use crate::errors::VaultError;
+use crate::game::Game;
 
 pub fn get_wizard_handles() -> Vec<isize> {
     Vec::new()
 }
 
-pub fn launch_game(_game_path: &str, _login_server: &str, _steam: bool) -> Result<u32, VaultError> {
+pub fn get_game_handles(_game: &Game) -> Vec<isize> {
+    Vec::new()
+}
+
+pub fn launch_game(
+    _game_path: &str,
+    _login_server: &str,
+    _steam: bool,
+    _game: &Game,
+) -> Result<u32, VaultError> {
     Err(VaultError::LaunchFailed(
         "launching the game is not supported on this platform; start Wizard101 manually".into(),
     ))
 }
 
-pub fn wait_for_new_handle(_before_handles: &HashSet<isize>, _timeout_secs: u64) -> Result<isize, VaultError> {
+pub fn wait_for_new_handle(_before_handles: &HashSet<isize>, _timeout_secs: u64, _game: &Game) -> Result<isize, VaultError> {
     Err(VaultError::LaunchTimeout(
         "launching is not supported on this platform".into(),
     ))

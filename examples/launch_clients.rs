@@ -14,12 +14,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let steam_mode = std::env::args().any(|a| a == "--steam");
     if steam_mode {
         steam::ensure_steam_ready(steam::STEAM_LOGIN_TIMEOUT_SECS)?;
-        steam::ensure_steam_appid(&path)?;
+        steam::ensure_steam_appid(&path, wizlaunch::game::WIZARD101.steam_app_id)?;
     }
     let before: HashSet<_> = launcher::get_wizard_handles().into_iter().collect();
     let mut launched = HashMap::new();
     for label in ["account-A", "account-B"] {
-        let pid = launcher::launch_game(&path, "login.us.wizard101.com:12000", steam_mode)?;
+        let pid = launcher::launch_game(&path, "login.us.wizard101.com:12000", steam_mode, &wizlaunch::game::WIZARD101)?;
         println!("{label}: launch PID {pid}");
         launched.insert(pid, label);
     }
