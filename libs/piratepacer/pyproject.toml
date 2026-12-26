@@ -6,6 +6,8 @@ requires-python = ">=3.13"
 license = "GPL-3.0-or-later"
 dependencies = [
     "loguru>=0.7.2",
+    "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices; sys_platform == 'darwin'",
 ]
 
 [build-system]
