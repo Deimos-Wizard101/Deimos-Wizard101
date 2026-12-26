@@ -11,8 +11,8 @@ binary (`sys._base_executable`), so the entitlement isn't on the image the kerne
 checks. This launcher **is** the interpreter (no re-exec), so the entitlement
 stays effective.
 
-(The game's own Wine loader must separately carry `get-task-allow`; see
-`libs/wizwalker/wizwalker/_macos.py` for that side.)
+(The game's own Wine loader must separately carry `get-task-allow`. Deimos offers
+to add it when launching a game; see `src/wine_debugging.py`.)
 
 ## Build + sign
 

@@ -1,5 +1,6 @@
 import sys
 import os
+import subprocess
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -8,7 +9,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QSize
 
-from src import game_mode
+from src import game_mode, wine_debugging
 from src.game_install import find_game_install, configure_game_install, configure_pirate_game
 from piratepacer.install import find_pirate_install, configure_pirate_install
 from src.gui.commands import GUICommand, GUICommandType
@@ -438,7 +439,50 @@ def build_launcher_tab(ctx):
             command, path = GUICommandType.LaunchPirateInstance, pirate_path_input
         else:
             command, path = GUICommandType.LaunchInstance, game_path_input
+        if not _confirm_game_access():
+            return
         send_queue.put(GUICommand(command, (selected, path.text().strip())))
+
+    def _game_runtime():
+        """Folder of the Wine this game runs in, where macOS can lock Deimos out of it."""
+        if sys.platform != 'darwin':
+            return None
+        pirate = ctx.game == game_mode.PIRATE
+        path = (pirate_path_input if pirate else game_path_input).text().strip()
+        if not path:
+            return None
+        try:
+            (configure_pirate_game if pirate else configure_game_install)(path)
+        except ValueError:
+            return None
+        return wine_debugging.configured_runtime()
+
+    def _change_game_access(change, runtime):
+        try:
+            change(runtime)
+            return True
+        except PermissionError:
+            QMessageBox.warning(ctx.window, tl('game_access'), tl('game_access_denied'))
+            subprocess.run(['/usr/bin/open', 'x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles'])
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            QMessageBox.warning(ctx.window, tl('game_access'), tl('game_access_failed').format(exc))
+        return False
+
+    def _confirm_game_access():
+        """Whether the game can be launched so that Deimos can log in to it and hook it."""
+        runtime = _game_runtime()
+        try:
+            if runtime is None or not wine_debugging.is_blocked(runtime):
+                return True
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return True
+        name = 'Pirate101' if ctx.game == game_mode.PIRATE else 'Wizard101'
+        box = QMessageBox(QMessageBox.Icon.Question, tl('game_access'), tl('game_access_prompt').format(name),
+                          parent=ctx.window)
+        allow = box.addButton(tl('game_access_allow'), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is allow and _change_game_access(wine_debugging.enable, runtime)
 
     # Resolve game path: saved setting > auto-detect
     _saved_path = ctx.settings.get_setting('game_path') if ctx.settings else None
@@ -490,6 +534,14 @@ def build_launcher_tab(ctx):
                     ctx.settings.set_setting(setting, path)
         path_row.addWidget(launcher_icon_btn(ctx, svgs['folder'], label, _pick))
         dlg_layout.addLayout(path_row)
+        runtime = _game_runtime()
+        if runtime is not None and wine_debugging.is_enabled(runtime):
+            undo = QPushButton(tl('game_access_undo'))
+            def _undo():
+                if _change_game_access(wine_debugging.disable, runtime):
+                    undo.setEnabled(False)
+            undo.clicked.connect(_undo)
+            dlg_layout.addWidget(undo)
         dlg.adjustSize()
         dlg.exec()
 

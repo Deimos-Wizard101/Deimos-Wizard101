@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.macos import enable_wine_debugging as repair
+from src import wine_debugging as repair
 
 
 class WineDebuggingTests(unittest.TestCase):
@@ -39,14 +39,14 @@ class WineDebuggingTests(unittest.TestCase):
     @patch.object(repair.subprocess, "run")
     def test_repair_repeat_and_restore(self, run):
         run.side_effect = self.codesign
-        repair.repair(self.runtime)
+        repair.enable(self.runtime)
         for name, content in self.originals.items():
             self.assertEqual((self.runtime / name).read_bytes(), content + b" signed")
             self.assertEqual((self.runtime / ".deimos-debug-backup" / name).read_bytes(), content)
         calls = run.call_count
-        self.assertIn("already enabled", repair.repair(self.runtime))
+        self.assertFalse(repair.enable(self.runtime))
         self.assertEqual(run.call_count, calls)
-        repair.repair(self.runtime, restore=True)
+        repair.disable(self.runtime)
         self.assertFalse((self.runtime / ".deimos-debug-backup").exists())
         for name, content in self.originals.items():
             self.assertEqual((self.runtime / name).read_bytes(), content)
@@ -59,7 +59,7 @@ class WineDebuggingTests(unittest.TestCase):
             return self.codesign(command, **kwargs)
         run.side_effect = fail
         with self.assertRaises(subprocess.CalledProcessError):
-            repair.repair(self.runtime)
+            repair.enable(self.runtime)
         for name, content in self.originals.items():
             self.assertEqual((self.runtime / name).read_bytes(), content)
         self.assertFalse((self.runtime / ".deimos-debug-backup").exists())
@@ -67,11 +67,11 @@ class WineDebuggingTests(unittest.TestCase):
     @patch.object(repair.subprocess, "run")
     def test_restore_does_not_overwrite_a_game_update(self, run):
         run.side_effect = self.codesign
-        repair.repair(self.runtime)
+        repair.enable(self.runtime)
         updated = self.runtime / "wineloader64"
         updated.write_bytes(b"updated by game installer")
-        with self.assertRaisesRegex(RuntimeError, "changed since the repair"):
-            repair.repair(self.runtime, restore=True)
+        with self.assertRaisesRegex(RuntimeError, "changed since it was signed"):
+            repair.disable(self.runtime)
         self.assertEqual(updated.read_bytes(), b"updated by game installer")
 
 
