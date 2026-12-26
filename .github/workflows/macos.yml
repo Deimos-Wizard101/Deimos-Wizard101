@@ -19,9 +19,6 @@ jobs:
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      # keystone has no arm64 wheel and its build predates CMake 4, which refuses
-      # it without this. The build ignores that failure, hence the import below.
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
     steps:
     - name: Checkout code
@@ -33,8 +30,13 @@ jobs:
     - name: Set up Python
       run: uv python install
 
+    # keystone has no arm64 wheel, and CMake 4 cannot configure its source. Its
+    # build ignores that failure, hence the import.
     - name: Install dependencies
       run: |
+        uv tool install 'cmake<4'
+        export PATH="$(uv tool dir --bin):$PATH"
+        cmake --version
         uv sync --group dev
         uv run --no-sync python -c 'import keystone'
 
