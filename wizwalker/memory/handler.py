@@ -61,6 +61,7 @@ from .hooks import (
     ServerMoveSnapbackHook,
     CalescentTrackerActiveHook,
     CalescentTrackerPositionHook,
+    CameraWheelHook,
     MemoryHook
 )
 from .memory_reader import MemoryReader, Primitive
@@ -107,15 +108,9 @@ class HookHandler(MemoryReader):
         # Linux thread-hijack RPC (start_thread): a cached writable done-flag.
         self._rpc_done = None
 
-        # Inline value-capture hooks (a jump patched over game .text that writes a
-        # captured pointer to scratch each frame) do NOT fire under Rosetta on
-        # macOS: a cross-process write to already-translated x86 code is ignored by
-        # Rosetta's self-modifying-code detection. So those hooks are unsupported on
-        # macOS — memory reads and the pointer-redirect RPC (start_thread → camera/
-        # freecam) still work. This capability keeps the platform split BELOW
-        # wizwalker's API: callers use activate_hooks identically everywhere.
+        # On macOS the player, stat and client pointers are resolved from the game's
+        # camera instead of hooks, so those three hooks are not installed there.
         self._supports_inline_hooks = sys.platform != "darwin"
-        self._warned_no_inline_hooks = False
 
         # TODO: Is this signature correct?
         self._active_hooks: dict[type, MemoryHook] = {}
@@ -512,36 +507,6 @@ class HookHandler(MemoryReader):
             wait_for_ready: Wait for hook values to be written
             timeout: How long to wait for hook values to be written (None for no timeout)
         """
-        # macOS/Rosetta: player/client/stat reads come from the hook-free camera
-        # chain and teleport from a direct position write, so those hooks aren't
-        # installed here. Every other hook DOES work on macOS — its .text writes go
-        # through zhol's guest W^X `write_code` into a rel32-near cave — so install
-        # them for full feature parity: root-window and render-context (which have no
-        # camera-free path and are needed by the GUI's window-tree reads, e.g.
-        # is_free/freecam), drops / auto-puzzle / snapback, and the quest arrow.
-        # Event hooks can stay empty until their event; readiness only depends
-        # on the player/client and per-frame UI pointers.
-        if sys.platform == "darwin":
-            # Batch every hook's jump write into one guest W^X RPC. Each install is
-            # otherwise its own RPC that waits ~seconds for the backgrounded game to
-            # tick (attach took ~20s+); batched it is a single round trip. The caves
-            # are still written immediately (plain writes to fresh pages); only the
-            # .text jumps are deferred and applied together on flush.
-            self._code_write_batch = []
-            try:
-                await self.activate_quest_hook()
-                await self.activate_root_window_hook(wait_for_ready=False)
-                await self.activate_render_context_hook(wait_for_ready=False)
-                await self.activate_drops_toggle_hook(wait_for_ready=False)
-                await self.activate_auto_puzzle_hook(wait_for_ready=False)
-                await self.activate_update_zone_counter_hook(wait_for_ready=False)
-                await self.activate_server_move_snapback_hook(wait_for_ready=False)
-            finally:
-                await self._flush_code_batch()
-            if wait_for_ready:
-                await self._wait_for_macos_ready(timeout)
-            return
-
         # Resolve the autobot (code cave) up front. Its scan also detects which
         # build the client is (self._game_compiled_type), and the pattern-branching
         # hooks below read that at construction time — so it must be set before any
@@ -585,15 +550,30 @@ class HookHandler(MemoryReader):
             "RootWindowHook",
             "RenderContextHook",
         }
+        if not self._supports_inline_hooks:
+            hook_free = {"PlayerHook", "PlayerStatHook", "ClientHook"}
+            activators = [entry for entry in activators if entry[0] not in hook_free]
+            essential -= hook_free
+
+        # Each macOS code write is an RPC that waits for the game to run, seconds when
+        # it is in the background, so the jumps are collected and applied together.
+        batch = [] if sys.platform == "darwin" else None
+        self._code_write_batch = batch
         failures: dict[str, Exception] = {}
-        for name, activate in activators:
-            try:
-                await activate()
-            except HookAlreadyActivated:
-                pass
-            except Exception as exc:  # keep going; one bad hook must not kill the rest
-                failures[name] = exc
-                logger.exception(f"[hook] {name}: failed to activate")
+        try:
+            for name, activate in activators:
+                pending = len(batch) if batch is not None else 0
+                try:
+                    await activate()
+                except HookAlreadyActivated:
+                    pass
+                except Exception as exc:  # keep going; one bad hook must not kill the rest
+                    if batch is not None:
+                        del batch[pending:]
+                    failures[name] = exc
+                    logger.exception(f"[hook] {name}: failed to activate")
+        finally:
+            await self._flush_code_batch()
 
         def _detail(names):
             return "; ".join(
@@ -615,7 +595,9 @@ class HookHandler(MemoryReader):
                 f"signatures for this build."
             )
 
-        if wait_for_ready:
+        if wait_for_ready and not self._supports_inline_hooks:
+            await self._wait_for_macos_ready(timeout)
+        elif wait_for_ready:
             wait_tasks = []
             for atter_name in [
                 "player_struct",
@@ -1029,6 +1011,56 @@ class HookHandler(MemoryReader):
             raise HookNotActive(CalescentTrackerPositionHook)
 
         return addr
+
+    async def activate_camera_wheel_hook(self):
+        """
+        Activate camera wheel hook, it does nothing until limits are set
+        """
+        if self._check_if_hook_active(CameraWheelHook):
+            raise HookAlreadyActivated("Camera wheel")
+
+        await self._check_for_autobot()
+
+        camera_wheel_hook = CameraWheelHook(self)
+        await camera_wheel_hook.hook()
+
+        self._active_hooks[CameraWheelHook] = camera_wheel_hook
+        self._base_addrs["wheel_limits"] = camera_wheel_hook.wheel_limits
+
+    async def deactivate_camera_wheel_hook(self):
+        """
+        Deactivate camera wheel hook
+        """
+        if not self._check_if_hook_active(CameraWheelHook):
+            raise HookNotActive("Camera wheel")
+
+        hook = self._active_hooks.pop(CameraWheelHook)
+        await hook.unhook()
+
+        del self._base_addrs["wheel_limits"]
+
+    async def read_camera_wheel_limits(self) -> tuple[int, float, float]:
+        """
+        Read the camera address, min and max the wheel is limited to
+        """
+        addr = self._base_addrs.get("wheel_limits")
+        if addr is None:
+            raise HookNotActive("Camera wheel")
+
+        return struct.unpack("<Qff", await self.read_bytes(addr, 16))
+
+    async def write_camera_wheel_limits(self, camera_address: int, minimum: float, maximum: float):
+        """
+        Limit the wheel to a distance range while the given camera is used
+        """
+        addr = self._base_addrs.get("wheel_limits")
+        if addr is None:
+            raise HookNotActive("Camera wheel")
+
+        # The hook ignores the limits while the camera does not match.
+        await self.write_bytes(addr, struct.pack("<Q", 0))
+        await self.write_bytes(addr + 8, struct.pack("<ff", minimum, maximum))
+        await self.write_bytes(addr, struct.pack("<Q", camera_address))
 
     async def activate_movement_teleport_hook(
             self, *, wait_for_ready: bool = False, timeout: float = None

@@ -43,8 +43,11 @@ class MacReadinessTests(unittest.IsolatedAsyncioTestCase):
     async def test_activation_honors_wait_for_ready(self):
         handler = self.handler()
         for name in ('quest', 'root_window', 'render_context', 'drops_toggle', 'auto_puzzle',
-                     'update_zone_counter', 'server_move_snapback'):
+                     'update_zone_counter', 'server_move_snapback', 'movement_teleport',
+                     'calescent_tracker_active', 'calescent_tracker_position'):
             setattr(handler, f'activate_{name}_hook', AsyncMock())
+        handler._supports_inline_hooks = False
+        handler._prepare_autobot = AsyncMock()
         handler._flush_code_batch = AsyncMock()
         handler._wait_for_macos_ready = AsyncMock()
         with patch('wizwalker.memory.handler.sys.platform', 'darwin'):

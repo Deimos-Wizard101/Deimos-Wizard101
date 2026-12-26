@@ -654,7 +654,7 @@ class CombatParticipant(PropertyClass):
     #     return await self.read_value_from_member("m_cheatSettings", "class SharedPointer<class CombatCheatSettings>")
 
     async def is_monster(self) -> int:
-        return await self.read_value_from_member("m_minionSubCircle", Primitive.uint32)
+        return await self.read_value_from_member("m_isMonster", Primitive.uint32)
 
     async def write_is_monster(self, is_monster: int):
         await self.write_value_to_member("m_isMonster", is_monster, Primitive.uint32)

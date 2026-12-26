@@ -968,6 +968,80 @@ class User32GetClassInfoBaseHook(AutoBotBaseHook):
 
 
 # Thanks to peechez for this class
+class CameraWheelHook(SimpleHook):
+    """
+    Replaces the game's scroll wheel zoom limits with our own for a single camera
+    """
+    instruction_length = 7
+    noops = 2
+    # camera address (uint64), min (float32), max (float32)
+    exports = [("wheel_limits", 16)]
+
+    def __init__(self, hook_handler, hook_cache = {}):
+        super().__init__(hook_handler, hook_cache)
+        # The second build inlined 16 bytes of unrelated code between the clamp
+        # and the range update.
+        if hook_handler._game_compiled_type == 1:
+            use_minimum, inlined = rb"\xEB\x07", b""
+            skip_clamp, past_maximum = rb"\x75\x55", rb"\x76\x14"
+            self._range_update = 0x31
+        else:
+            use_minimum = rb"\xEB\x17"
+            inlined = rb"\x48\x8B\xAE\x08\x01\x00\x00\xF0\xFF\x43\x08\xE9...."
+            skip_clamp, past_maximum = rb"\x75\x65", rb"\x76\x24"
+            self._range_update = 0x41
+        self._clamp_done = self._range_update + 0x54
+
+        # Both clamp paths and the code they return to are matched, since the hook
+        # jumps into the middle of it.
+        self.pattern = (
+            rb"\x80\xBE\xE8\x01\x00\x00\x00" + skip_clamp +
+            rb"\xF3\x0F\x10\x05....\x0F\x2F\xC1" + past_maximum +
+            rb"\x48\x8D\x05....\x0F\x2F\x0D....\x48\x0F\x47\xC1" + use_minimum + inlined +
+            rb"\x48\x8D\x05....\xF3\x0F\x10\x10\xF3\x0F\x11\x11"
+            rb"\xF3\x0F\x10\x8E\x44\x01\x00\x00\x0F\x28\xC1\xF3\x0F\x58\xC2"
+            rb"\xF3\x0F\x11\x86\x48\x01\x00\x00\xF3\x0F\x5C\xD1"
+            rb"\xF3\x0F\x11\x96\x4C\x01\x00\x00\xEB\x27"
+            rb"\xF3\x0F\x10\x86\x48\x01\x00\x00\x0F\x2F\xC1\x76\x16"
+            rb"\x48\x8D\x05....\x0F\x2F\x0D....\x48\x0F\x47\xC1"
+            rb"\xF3\x0F\x10\x00\xF3\x0F\x11\x01"
+        )
+
+    async def get_hook_address(self, size: int) -> int:
+        return await super().get_hook_address(100)
+
+    async def bytecode_generator(self, packed_exports):
+        # rsi is the camera, rcx points at its distance target, xmm1 is the new target
+        original = b"\x80\xBE\xE8\x01\x00\x00\x00"  # cmp byte ptr [rsi+1E8],00
+        clamp = (
+            b"\xF3\x0F\x5F\x48\x08"  # maxss xmm1,[rax+08]
+            b"\xF3\x0F\x5D\x48\x0C"  # minss xmm1,[rax+0C]
+            b"\xF3\x0F\x11\x09"  # movss [rcx],xmm1
+            b"\x58"  # pop rax
+        ) + original
+        start = (
+            b"\x50"  # push rax
+            b"\x48\xB8" + packed_exports[0][1] +  # mov rax,wheel_limits
+            b"\x48\x3B\x30"  # cmp rsi,[rax]
+        )
+
+        def relative(position: int, target: int) -> bytes:
+            return struct.pack("<i", self.jump_address + target - (self.hook_address + position))
+
+        position = len(start) + 2 + len(clamp)
+        clamp += b"\x0F\x85" + relative(position + 6, self._clamp_done)  # jne clamp done
+        clamp += b"\x48\x89\xC8"  # mov rax,rcx
+        clamp += b"\xE9" + relative(position + 14, self._range_update)  # jmp range update
+
+        return (
+            start
+            + b"\x75" + bytes([len(clamp)])  # jne not our camera
+            + clamp
+            + b"\x58"  # pop rax
+            + original
+        )
+
+
 class DanceGameMovesHook(SimpleHook):
     instruction_length = 7
     exports = [("dance_game_moves", 8)]

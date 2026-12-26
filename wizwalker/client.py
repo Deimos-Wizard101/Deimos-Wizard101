@@ -530,7 +530,8 @@ class Client:
             wait_on_inuse_timeout: float = 1.0,
             purge_on_after_unuser_fixer: bool = True,
             purge_on_after_unuser_fixer_timeout: float = 0.6,
-    ):
+            nudge: bool = False,
+    ) -> bool:
         """
         Teleport the client
 
@@ -543,23 +544,46 @@ class Client:
             wait_on_inuse_timeout: Time to wait for inuse flag to be setback
             purge_on_after_unuser_fixer: If should wait for inuse flag after and reset if not set
             purge_on_after_unuser_fixer_timeout: Time to wait for inuse flag to reset if not set
+            nudge: Tap forward if the game does not pick the teleport up, since it is only
+                applied on the client's next movement update
+
+        Returns:
+            If the game applied the teleport
         """
-        if not self.hook_handler._supports_inline_hooks:
-            # macOS/Rosetta: the inline movement-teleport hook can't fire. Apply the
-            # teleport by writing the player's position directly — visually confirmed
-            # to move the character. There's no collision stepping, so a target inside
-            # geometry may be snapped back by the server (same as a short Windows hop).
-            # Return before the re-entrancy guard below so the flag isn't left stuck.
+        if sys.platform == "darwin" and not self.hook_handler._check_if_hook_active(MovementTeleportHook):
+            # The hook is optional there; writing the position still moves the player.
             await self.body.write_position(xyz)
             if yaw is not None:
                 await self.body.write_yaw(yaw)
-            return
+            return True
 
         if self._currently_teleporting:
-            return
+            return False
 
         self._currently_teleporting = True
+        try:
+            return await self._teleport_in_steps(
+                xyz,
+                yaw,
+                wait_on_inuse,
+                wait_on_inuse_timeout,
+                purge_on_after_unuser_fixer,
+                purge_on_after_unuser_fixer_timeout,
+                nudge,
+            )
+        finally:
+            self._currently_teleporting = False
 
+    async def _teleport_in_steps(
+            self,
+            xyz: XYZ,
+            yaw: float | None,
+            wait_on_inuse: bool,
+            wait_on_inuse_timeout: float,
+            purge_on_after_unuser_fixer: bool,
+            purge_on_after_unuser_fixer_timeout: float,
+            nudge: bool,
+    ) -> bool:
         client_object_addr = await self.client_object.read_base_address()
 
         player_is_mounted = False
@@ -592,21 +616,20 @@ class Client:
         teleport_distance_snapback_unlikely = 2800 if player_is_mounted else 2000
 
         if teleport_distance == 0 or distance_from_final <= teleport_distance_snapback_unlikely:
-            await self._teleport_object(
+            applied = await self._teleport_object(
                 client_object_addr,
                 xyz,
                 wait_on_inuse,
                 wait_on_inuse_timeout,
                 purge_on_after_unuser_fixer,
                 purge_on_after_unuser_fixer_timeout,
+                nudge,
             )
 
             if yaw is not None:
                 await self.body.write_yaw(yaw)
 
-            self._currently_teleporting = False
-
-            return
+            return applied
 
         angle = math.atan2(xyz.y - current_xyz.y, xyz.x - current_xyz.x)
         current_teleport_distance = teleport_distance
@@ -632,6 +655,7 @@ class Client:
                 wait_on_inuse_timeout,
                 purge_on_after_unuser_fixer,
                 purge_on_after_unuser_fixer_timeout,
+                nudge,
             )
 
             try:
@@ -661,13 +685,14 @@ class Client:
                 await asyncio.sleep(1)
                 fail_counter = 0
 
-            await self._teleport_object(
+            applied = await self._teleport_object(
                 client_object_addr,
                 xyz,
                 wait_on_inuse,
                 wait_on_inuse_timeout,
                 purge_on_after_unuser_fixer,
                 purge_on_after_unuser_fixer_timeout,
+                nudge,
             )
 
             try:
@@ -686,7 +711,7 @@ class Client:
         if yaw is not None:
             await self.body.write_yaw(yaw)
 
-        self._currently_teleporting = False
+        return applied
 
     async def _teleport_object(
             self,
@@ -696,7 +721,8 @@ class Client:
             wait_on_inuse_timeout: float = 1.0,
             purge_on_after_unuser_fixer: bool = True,
             purge_on_after_unuser_fixer_timeout: float = 0.6,
-    ):
+            nudge: bool = False,
+    ) -> bool:
         if not self.hook_handler._check_if_hook_active(MovementTeleportHook):
             raise RuntimeError("Movement teleport not active")
 
@@ -719,23 +745,12 @@ class Client:
 
         await self.hook_handler.replace_instructions([(je, b"\x90" * 6) for je in jes])
 
+        timed_out = False
         if purge_on_after_unuser_fixer:
-            timed_out = False
-            try:
-                await maybe_wait_for_value_with_timeout(
-                    self._teleport_helper.should_update,
-                    # On Linux the je's stay NOPed until this returns and Python
-                    # restores them, so poll tightly: at the default 0.5 s cadence
-                    # the movement code is disabled for up to half a second after
-                    # landing and residual motion (worse with speedhack) drifts
-                    # the character. A few ms keeps it close to Windows' same-frame
-                    # restore. Windows self-restores in the hook, so cadence is moot.
-                    sleep_time=0.005 if sys.platform != "win32" else 0.01,
-                    value=False,
-                    timeout=purge_on_after_unuser_fixer_timeout,
-                )
-            except ExceptionalTimeout:
-                timed_out = True
+            timed_out = not await self._teleport_applied(purge_on_after_unuser_fixer_timeout)
+            if timed_out and nudge:
+                await self.send_key(Keycode.W, 0.05)
+                timed_out = not await self._teleport_applied(purge_on_after_unuser_fixer_timeout)
 
             # On Windows the injected hook restores the NOPed je bytes itself right
             # after applying the teleport, so only a timeout (teleport never landed)
@@ -749,6 +764,26 @@ class Client:
                 )
             if timed_out:
                 await self._teleport_helper.write_should_update(False)
+
+        return not timed_out
+
+    async def _teleport_applied(self, timeout: float) -> bool:
+        try:
+            await maybe_wait_for_value_with_timeout(
+                self._teleport_helper.should_update,
+                # Off Windows the je's stay NOPed until this returns and Python
+                # restores them, so poll tightly: at the default 0.5 s cadence
+                # the movement code is disabled for up to half a second after
+                # landing and residual motion (worse with speedhack) drifts
+                # the character. A few ms keeps it close to Windows' same-frame
+                # restore. Windows self-restores in the hook, so cadence is moot.
+                sleep_time=0.005 if sys.platform != "win32" else 0.01,
+                value=False,
+                timeout=timeout,
+            )
+        except ExceptionalTimeout:
+            return False
+        return True
 
     async def enable_drops(self):
         if not self.hook_handler._check_if_hook_active(DropsToggleHook):

@@ -58,16 +58,16 @@ class CoreObject(DynamicMemoryObject, PropertyClass):
         await self.write_value_to_member("m_speedMultiplier", val, Primitive.int16)
 
     async def mobile_id(self) -> int:
-        return await self.read_value_from_member("m_turnSpeedMultiplier", Primitive.uint16)
+        return await self.read_value_from_member("m_nMobileID", Primitive.uint16)
 
     async def write_mobile_id(self, val: int):
-        await self.write_value_to_member("m_turnSpeedMultiplier", val, Primitive.uint16)
+        await self.write_value_to_member("m_nMobileID", val, Primitive.uint16)
 
     async def scale(self) -> float:
-        return await self.read_value_from_member("m_nMobileID", Primitive.float32)
+        return await self.read_value_from_member("m_fScale", Primitive.float32)
 
     async def write_scale(self, val: float):
-        await self.write_value_to_member("m_nMobileID", val, Primitive.float32)
+        await self.write_value_to_member("m_fScale", val, Primitive.float32)
 
     # note: not defined
     async def parent(self) -> Optional["CoreObject"]:
