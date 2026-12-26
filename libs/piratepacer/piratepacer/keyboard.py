@@ -17,7 +17,15 @@ if sys.platform == "win32":
 
 elif sys.platform == "darwin":
     def tap(handle: int, key: str, seconds: float):
-        raise NotImplementedError("key presses for Pirate101 are not supported on macOS yet")
+        from wizwalker import _macos
+
+        # Virtual-key codes for letters and digits are their ASCII codes.
+        vk = ord(key.upper())
+        _macos.send_keydown_to_window(handle, vk)
+        try:
+            time.sleep(seconds)
+        finally:
+            _macos.send_keyup_to_window(handle, vk)
 
 else:
     _display = None
