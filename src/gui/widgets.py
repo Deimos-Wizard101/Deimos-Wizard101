@@ -9,7 +9,7 @@ import pyperclip
 from PyQt6.QtWidgets import (
     QWidget, QTabWidget, QTabBar, QCheckBox, QStackedWidget, QDialog,
     QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QPlainTextEdit,
-    QToolTip,
+    QToolTip, QButtonGroup,
 )
 from PyQt6.QtCore import (
     QTimer, Qt, QMetaObject, Q_ARG, pyqtSlot, pyqtSignal,
@@ -125,6 +125,40 @@ class AnimatedTabWidget(QTabWidget):
 
         group.finished.connect(on_finished)
         group.start()
+
+
+class GameSwitch(QWidget):
+    """One button per game, the selected one filled in."""
+
+    selected = pyqtSignal(str)
+
+    def __init__(self, games: dict, parent=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        group = QButtonGroup(self)
+        self.buttons = {}
+        for game, name in games.items():
+            button = QPushButton(name)
+            button.setCheckable(True)
+            button.setFixedHeight(22)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(lambda _, g=game: self.selected.emit(g))
+            group.addButton(button)
+            layout.addWidget(button)
+            self.buttons[game] = button
+
+    def select(self, game: str):
+        self.buttons[game].setChecked(True)
+
+    def set_colors(self, fill: str, text: str):
+        self.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {text}; border: 1px solid {fill};"
+            " border-radius: 4px; padding: 0px 8px; font-weight: normal; }"
+            f"QPushButton:checked {{ background: {fill}; color: white; }}"
+        )
 
 
 class ToggleSwitch(QCheckBox):

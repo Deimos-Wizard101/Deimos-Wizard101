@@ -20,3 +20,4 @@ dist/
 !.gitignore
 .*
 target/
+type_dumps/

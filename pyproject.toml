@@ -22,7 +22,8 @@ dependencies = [
     "requests>=2.32.3",
     "thefuzz>=0.22.1",
     "wizwalker",
-    "wizsprinter",
+    "wizsprinter[pirate]",
+    "piratepacer",
     "wizlaunch",
     "kinif",
     "numpy>=2.4.6",
@@ -42,11 +43,12 @@ packages = ["src"]
 override-dependencies = ["pefile>=2024.8.26"]
 
 [tool.uv.workspace]
-members = ["libs/wizwalker", "libs/wizsprinter", "libs/wizlaunch", "libs/kinif"]
+members = ["libs/wizwalker", "libs/wizsprinter", "libs/piratepacer", "libs/wizlaunch", "libs/kinif"]
 
 [tool.uv.sources]
 wizwalker = { workspace = true }
 wizsprinter = { workspace = true }
+piratepacer = { workspace = true }
 wizlaunch = { workspace = true }
 kinif = { workspace = true }
 

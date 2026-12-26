@@ -341,7 +341,8 @@ async def parse_command(clients: List[Client], command_str: str):
     await asyncio.sleep(0)
 
 
-async def execute_flythrough(client: Client, flythrough_data: str, line_seperator: str = '\n'):
+async def execute_flythrough(camera: CameraController, flythrough_data: str, line_seperator: str = '\n'):
+    # Runs the commands on a free camera of either game.
     flythrough_actions = flythrough_data.split(line_seperator)
 
     web_command_strs = ['webpage', 'pull', 'embed']
@@ -357,10 +358,6 @@ async def execute_flythrough(client: Client, flythrough_data: str, line_seperato
         else:
             new_commands.append(command_str)
 
-    if not await client.game_client.is_freecam():
-        await client.camera_freecam()
-
-    camera = await client.game_client.free_camera_controller()
     for action in new_commands:
         await parse_camera_command(camera, action)
 

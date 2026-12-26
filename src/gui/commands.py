@@ -13,6 +13,7 @@ class GUICommandType(Enum):
     CloseFromBackend = auto()
 
     # window -> deimos
+    SetGame = auto()  # GUI -> Backend: data = (game, ids of the actions it hides)
     ToggleOption = auto()
     Copy = auto()
     SelectEnemy = auto()
@@ -80,6 +81,7 @@ class GUICommandType(Enum):
 
     # Launcher
     LaunchInstance = auto()
+    LaunchPirateInstance = auto()  # GUI -> Backend: data = (nicknames, pirate101 game path)
     SaveAccount = auto()       # GUI -> Backend: data = (nickname, steam: bool)
     UpdateAccount = auto()     # GUI -> Backend: data = (nickname, steam: bool); updates settings only
     DeleteAccount = auto()
@@ -106,6 +108,9 @@ class GUICommandType(Enum):
 class GUIKeys:
     toggle_speedhack = "togglespeedhack"
     toggle_combat = "togglecombat"
+    toggle_combat_speedup = "togglecombatspeedup"
+    toggle_auto_chest = "toggleautochest"
+    toggle_auto_wisps = "toggleautowisps"
     toggle_dialogue = "toggledialogue"
     toggle_sigil = "togglesigil"
     toggle_questing = "toggle_questing"

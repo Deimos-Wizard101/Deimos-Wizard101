@@ -51,6 +51,9 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             "asyncio": asyncio,
             "logger": Mock(),
             "client_resizing_manager": SimpleNamespace(shutdown=AsyncMock()),
+            "pirate_resizing_manager": SimpleNamespace(shutdown=AsyncMock()),
+            "pirate_clients_registry": [],
+            "pirate_speeds_registry": {},
             "listener": SimpleNamespace(stop=AsyncMock()),
             "walker": SimpleNamespace(clients=[]),
             "tool_status": True,
@@ -67,6 +70,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         await ns["run_backend"]()
         ns["listener"].stop.assert_awaited_once()
         ns["client_resizing_manager"].shutdown.assert_awaited_once()
+        ns["pirate_resizing_manager"].shutdown.assert_awaited_once()
         ns["gui_send_queue"].put.assert_called_once()
         self.assertFalse(ns["tool_status"])
 

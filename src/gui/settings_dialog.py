@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QColor
 
+from src import game_mode
 from src.gui.commands import GUICommand, GUICommandType
 from src.settings_manager import DEFAULT_SETTINGS, DEFAULT_THEME, RESTART_REQUIRED_KEYS
 
@@ -101,13 +102,26 @@ def show_settings_dialog(ctx):
 
     widgets = {}  # key -> widget
 
+    def _available(key):
+        return game_mode.has_setting(ctx.game, key)
+
+    def _add_group(group, form):
+        if form.rowCount():
+            layout.addWidget(group)
+        else:
+            group.deleteLater()
+
     def _add_checkbox(form, key, label_key):
+        if not _available(key):
+            return
         cb = QCheckBox(tl(label_key))
         cb.setChecked(bool(current.get(key, DEFAULT_SETTINGS.get(key))))
         form.addRow(cb)
         widgets[key] = cb
 
     def _add_client_combo(form, key, label_key):
+        if not _available(key):
+            return
         combo = _NoScrollComboBox()
         combo.addItems(_CLIENT_OPTIONS)
         val = current.get(key)
@@ -128,6 +142,18 @@ def show_settings_dialog(ctx):
     general_form.addRow(tl('setting_speed_multiplier'), speed_spin)
     widgets['speed_multiplier'] = speed_spin
 
+    if _available('combat_speedup'):
+        speedup_spin = _NoScrollDoubleSpinBox()
+        speedup_spin.setRange(1.0, 10.0)
+        speedup_spin.setSingleStep(0.5)
+        speedup_spin.setDecimals(1)
+        speedup_spin.setValue(float(current.get('combat_speedup', DEFAULT_SETTINGS['combat_speedup'])))
+        general_form.addRow(tl('setting_combat_speedup'), speedup_spin)
+        widgets['combat_speedup'] = speedup_spin
+
+    _add_checkbox(general_form, 'use_wounded_companions', 'setting_use_wounded_companions')
+    _add_checkbox(general_form, 'pick_companions', 'setting_pick_companions')
+    _add_checkbox(general_form, 'pick_powers', 'setting_pick_powers')
     _add_checkbox(general_form, 'use_potions', 'setting_use_potions')
     _add_checkbox(general_form, 'buy_potions', 'setting_buy_potions')
     _add_checkbox(general_form, 'rich_presence', 'setting_rich_presence')
@@ -306,7 +332,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(sigil_form, 'use_team_up', 'setting_use_team_up')
     _add_client_combo(sigil_form, 'client_to_follow', 'setting_client_to_follow')
 
-    layout.addWidget(sigil_group)
+    _add_group(sigil_group, sigil_form)
 
     # ---- Questing ----
     questing_group = QGroupBox(tl('settings_questing'))
@@ -318,7 +344,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(questing_form, 'gear_switching_in_solo_zones', 'setting_gear_switching')
     _add_client_combo(questing_form, 'hitter_client', 'setting_hitter_client')
 
-    layout.addWidget(questing_group)
+    _add_group(questing_group, questing_form)
 
     # ---- Auto Pet ----
     pet_group = QGroupBox(tl('settings_auto_pet'))
@@ -328,7 +354,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(pet_form, 'ignore_pet_level_up', 'setting_ignore_pet_level_up')
     _add_checkbox(pet_form, 'only_play_dance_game', 'setting_only_dance_game')
 
-    layout.addWidget(pet_group)
+    _add_group(pet_group, pet_form)
 
     # ---- Combat ----
     combat_group = QGroupBox(tl('settings_combat'))
@@ -339,7 +365,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(combat_form, 'automatic_team_based_combat', 'setting_auto_team_combat')
     _add_checkbox(combat_form, 'discard_duplicate_cards', 'setting_discard_duplicates')
 
-    layout.addWidget(combat_group)
+    _add_group(combat_group, combat_form)
 
     # ---- Client ----
     client_group = QGroupBox(tl('settings_client'))
@@ -349,7 +375,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(client_form, 'client_resizing', 'setting_client_resizing')
     _add_checkbox(client_form, 'chained_teleport', 'setting_chained_teleport')
 
-    layout.addWidget(client_group)
+    _add_group(client_group, client_form)
 
     # ---- Launcher ----
     launcher_group = QGroupBox(tl('settings_launcher'))
@@ -359,7 +385,7 @@ def show_settings_dialog(ctx):
     _add_checkbox(launcher_form, 'remember_chosen_clients', 'setting_remember_chosen_clients')
     _add_checkbox(launcher_form, 'verify_patch_files', 'setting_verify_patch_files')
 
-    layout.addWidget(launcher_group)
+    _add_group(launcher_group, launcher_form)
 
     # ---- Updates ----
     updates_group = QGroupBox(tl('settings_updates'))

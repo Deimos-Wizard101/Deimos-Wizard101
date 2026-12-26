@@ -16,8 +16,14 @@ DEFAULT_THEME = {
 }
 
 DEFAULT_SETTINGS = {
+    # The game Deimos was last set to
+    "game": "wizard101",
     # [settings]
     "speed_multiplier": 5.0,
+    "combat_speedup": 5.0,
+    "use_wounded_companions": True,
+    "pick_companions": True,
+    "pick_powers": True,
     "use_potions": True,
     "rich_presence": True,
     "drop_logging": True,
@@ -111,6 +117,9 @@ DEFAULT_HOTKEYS = {
     "toggle_auto_pet": None,
     "toggle_auto_potion": None,
     "toggle_drops": None,
+    "toggle_combat_speedup": None,
+    "toggle_auto_chest": None,
+    "toggle_auto_wisps": None,
 }
 
 # Maps ini key names -> action_id

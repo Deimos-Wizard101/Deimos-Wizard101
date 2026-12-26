@@ -142,7 +142,12 @@
         zhol = pyo3Ext {
           pname = "zhol";
           version = "1.0.0";
-          src = zhol-src;
+          # A path: override copies the checkout as is, and installPhase could pick
+          # up a stale library from its target/.
+          src = pkgs.lib.cleanSourceWith {
+            src = zhol-src;
+            filter = path: _: path != "${zhol-src}/target";
+          };
           features = [ "python" ];
         };
         kinif = pyo3Ext {
@@ -154,6 +159,14 @@
           pname = "wizlaunch";
           version = "0.1.0";
           src = ./libs/wizlaunch;
+        };
+
+        # The "verify/patch before launch" patcher; src/wizpatch_runner.py runs it.
+        wizpatch = pkgs.rustPlatform.buildRustPackage {
+          pname = "wizpatch";
+          version = "1.0.0";
+          src = ./libs/wizpatch;
+          cargoLock.lockFile = ./libs/wizpatch/Cargo.lock;
         };
 
         # ---- in-repo Python libraries ----------------------------------------
@@ -177,6 +190,19 @@
           # pymem is Windows-only; on Linux src/linux_backend/pymem shims it over
           # zhol, and that directory is added to the path by the wrapper below.
           pythonRemoveDeps = [ "pymem" ];
+          dontCheckRuntimeDeps = true;
+        };
+
+        # Pirate101's wizwalker-equivalent. Standalone by design: it sits on
+        # zhol directly and never imports wizwalker.
+        piratepacer = py.buildPythonPackage {
+          pname = "piratepacer";
+          version = "0.1.0";
+          format = "pyproject";
+          src = ./libs/piratepacer;
+          nativeBuildInputs = [ py.hatchling ];
+          propagatedBuildInputs = [ py.loguru ];
+          doCheck = false;
           dontCheckRuntimeDeps = true;
         };
 
@@ -209,7 +235,7 @@
             py.pyobjc-framework-Quartz
             py.pyobjc-framework-ApplicationServices
           ]
-          ++ [ katsuba wiztype wizwalker wizsprinter zhol kinif wizlaunch ];
+          ++ [ katsuba wiztype wizwalker wizsprinter piratepacer zhol kinif wizlaunch ];
 
         pythonEnv = python.withPackages (_: pythonDeps);
 
@@ -283,7 +309,7 @@
               --add-flags "$out/share/deimos/Deimos.py" \
               --chdir "$out/share/deimos" \
               --prefix PYTHONPATH : "$out/share/deimos/src/linux_backend" \
-              --prefix PATH : ${pkgs.lib.makeBinPath (linuxTools ++ [ pythonEnv ])} \
+              --prefix PATH : ${pkgs.lib.makeBinPath (linuxTools ++ [ pythonEnv wizpatch ])} \
               "''${platformArgs[@]}" "''${qtWrapperArgs[@]}"
 
             runHook postInstall

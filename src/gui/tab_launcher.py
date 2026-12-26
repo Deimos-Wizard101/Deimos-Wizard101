@@ -8,7 +8,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QSize
 
+from src import game_mode
 from src.game_install import find_game_install, configure_game_install
+from piratepacer.install import find_pirate_install, configure_pirate_install
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import (
     centered_label, launcher_icon_btn, launcher_small_icon_btn,
@@ -67,14 +69,8 @@ def build_launcher_tab(ctx):
     ctx.widget_tags['AccountList'] = account_list
 
     def _on_account_rows_moved(*_args):
-        nicknames = []
-        for i in range(account_list.count()):
-            item = account_list.item(i)
-            w = account_list.itemWidget(item)
-            if w:
-                label = w.findChild(QLabel)
-                if label:
-                    nicknames.append(label.text())
+        nicknames = [account_list.item(i).data(Qt.ItemDataRole.UserRole)
+                     for i in range(account_list.count())]
         if nicknames:
             send_queue.put(GUICommand(GUICommandType.ReorderAccounts, nicknames))
 
@@ -168,8 +164,29 @@ def build_launcher_tab(ctx):
         dlg.adjustSize()
         dlg.exec()
 
-    def _build_account_item_widget(nickname: str, disabled: bool = False,
-                                   error: str = None, steam: bool = None):
+    _dim_text = ("color: rgba(255,255,255,80);" if ctx.theme in ('black', 'dark')
+                 else "color: rgba(0,0,0,80);")
+
+    def _show_account_state(nickname, cb, lbl):
+        """Accounts in use can't be launched again. One in the other game says so, since
+        it isn't in this game's client list."""
+        active = _last_hooked_data.get('active_accounts', {}).get(nickname)
+        elsewhere = active is not None and active['game'] != ctx.game
+        text = nickname
+        if elsewhere:
+            where = game_mode.GAMES[active['game']]
+            text += f" ({where} - {active['title']})" if active['title'] else f" ({where})"
+        lbl.setText(text)
+        managed = nickname in ctx.widget_tags.get('managed_accounts', set())
+        remember = ctx.settings and ctx.settings.get_setting('remember_chosen_clients')
+        blocked = elsewhere or (managed and not remember)
+        cb.setEnabled(not blocked)
+        if blocked:
+            cb.setChecked(False)
+        lbl.setStyleSheet(_dim_text if blocked else "")
+        lbl.setToolTip(tl('already_active') if blocked else "")
+
+    def _build_account_item_widget(nickname: str, error: str = None, steam: bool = None):
         row = QWidget(account_list)
         row.setStyleSheet("background: transparent;")
         row_layout = QHBoxLayout(row)
@@ -183,11 +200,7 @@ def build_launcher_tab(ctx):
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         row_layout.addWidget(lbl, 1)
 
-        if disabled:
-            cb.setEnabled(False)
-            cb.setChecked(False)
-            lbl.setStyleSheet("color: rgba(255,255,255,80);" if ctx.theme in ('black', 'dark') else "color: rgba(0,0,0,80);")
-            lbl.setToolTip(tl('already_active'))
+        _show_account_state(nickname, cb, lbl)
 
         # Validation warning: hovering shows the wizlaunch error; clicking opens
         # the update dialog (pre-filled, never re-prompting for credentials).
@@ -212,8 +225,6 @@ def build_launcher_tab(ctx):
         return row
 
     def _populate_account_list(accounts: list):
-        remember = ctx.settings and ctx.settings.get_setting('remember_chosen_clients')
-        managed = ctx.widget_tags.get('managed_accounts', set())
         account_list.setUpdatesEnabled(False)
         account_list.clear()
         for entry in accounts:
@@ -227,38 +238,19 @@ def build_launcher_tab(ctx):
                 nick, error, steam = entry, None, None
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 28))
-            row_widget = _build_account_item_widget(
-                nick,
-                disabled=(nick in managed and not remember),
-                error=error,
-                steam=steam,
-            )
+            item.setData(Qt.ItemDataRole.UserRole, nick)
+            row_widget = _build_account_item_widget(nick, error=error, steam=steam)
             account_list.addItem(item)
             account_list.setItemWidget(item, row_widget)
         account_list.setUpdatesEnabled(True)
 
-    def _refresh_account_eligibility(managed_accounts):
-        remember = ctx.settings and ctx.settings.get_setting('remember_chosen_clients')
-        managed = set(managed_accounts)
+    def _refresh_account_eligibility():
         for i in range(account_list.count()):
             item = account_list.item(i)
             w = account_list.itemWidget(item)
-            if not w:
-                continue
-            cb = w.findChild(QCheckBox)
-            lbl = w.findChild(QLabel)
-            if not cb or not lbl:
-                continue
-            nick = lbl.text()
-            if nick in managed and not remember:
-                cb.setEnabled(False)
-                cb.setChecked(False)
-                lbl.setStyleSheet("color: rgba(255,255,255,80);" if ctx.theme in ('black', 'dark') else "color: rgba(0,0,0,80);")
-                lbl.setToolTip(tl('already_active'))
-            else:
-                cb.setEnabled(True)
-                lbl.setStyleSheet("")
-                lbl.setToolTip("")
+            if w:
+                _show_account_state(item.data(Qt.ItemDataRole.UserRole),
+                                    w.findChild(QCheckBox), w.findChild(QLabel))
 
     def _build_hooked_client_widget(info: dict):
         row = QWidget(hooked_clients_list)
@@ -300,7 +292,7 @@ def build_launcher_tab(ctx):
         row_layout.setContentsMargins(2, 0, 2, 0)
         row_layout.setSpacing(4)
 
-        lbl = QLabel(f"Wizard101 ({handle})")
+        lbl = QLabel(f"{game_mode.GAMES[ctx.game]} ({handle})")
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lbl.setStyleSheet("color: rgba(255,255,255,120);" if ctx.theme in ('black', 'dark') else "color: rgba(0,0,0,120);")
         row_layout.addWidget(lbl, 1)
@@ -327,7 +319,7 @@ def build_launcher_tab(ctx):
         row_layout.setSpacing(4)
 
         _dim = "color: rgba(255,255,255,120);" if ctx.theme in ('black', 'dark') else "color: rgba(0,0,0,120);"
-        display = nick if nick else f"Wizard101 ({handle})"
+        display = nick if nick else f"{game_mode.GAMES[ctx.game]} ({handle})"
         lbl = QLabel(display)
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lbl.setStyleSheet(_dim)
@@ -347,8 +339,9 @@ def build_launcher_tab(ctx):
     def _rebuild_hooked_clients_list():
         hooked_clients_list.setUpdatesEnabled(False)
         hooked_clients_list.clear()
-        hooked = _last_hooked_data.get('hooked', [])
-        unmanaged = _last_hooked_data.get('unmanaged', [])
+        hooked = [info for info in _last_hooked_data.get('hooked', []) if info['game'] == ctx.game]
+        unmanaged = _last_hooked_data.get(
+            'unmanaged_pirate' if ctx.game == game_mode.PIRATE else 'unmanaged', [])
         hooking_backend = set(_last_hooked_data.get('hooking', []))
         hooked_handle_set = {info['handle'] for info in hooked}
 
@@ -366,7 +359,7 @@ def build_launcher_tab(ctx):
             hooked_clients_list.setItemWidget(item, row_widget)
 
         for h in list(_hooking_handles):
-            if h not in hooked_handle_set:
+            if h in unmanaged and h not in hooked_handle_set:
                 item = QListWidgetItem()
                 item.setSizeHint(QSize(0, 28))
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -378,6 +371,8 @@ def build_launcher_tab(ctx):
         # keyed by nickname since no window handle exists yet. They hand off to the
         # handle-keyed "hooking" spinner above once the client's window appears.
         for entry in _last_hooked_data.get('launching', []):
+            if entry['game'] != ctx.game:
+                continue
             nick = entry.get('nick')
             status = entry.get('status', 'launching')
             item = QListWidgetItem()
@@ -423,7 +418,8 @@ def build_launcher_tab(ctx):
             send_queue.put(GUICommand(GUICommandType.ReorderClients, handles))
             old_hooked = _last_hooked_data.get('hooked', [])
             handle_to_info = {info['handle']: info for info in old_hooked}
-            _last_hooked_data['hooked'] = [handle_to_info[h] for h in handles if h in handle_to_info]
+            _last_hooked_data['hooked'] = [handle_to_info[h] for h in handles if h in handle_to_info] + [
+                info for info in old_hooked if info['handle'] not in handles]
             _rebuild_hooked_clients_list()
 
     hooked_clients_list.model().rowsMoved.connect(_on_hooked_rows_moved)
@@ -434,14 +430,15 @@ def build_launcher_tab(ctx):
         for i in range(account_list.count()):
             item = account_list.item(i)
             w = account_list.itemWidget(item)
-            if w:
-                cb = w.findChild(QCheckBox)
-                lbl = w.findChild(QLabel)
-                if cb and lbl and cb.isChecked():
-                    selected.append(lbl.text())
-        if selected:
-            game_path = game_path_input.text().strip()
-            send_queue.put(GUICommand(GUICommandType.LaunchInstance, (selected, game_path)))
+            if w and w.findChild(QCheckBox).isChecked():
+                selected.append(item.data(Qt.ItemDataRole.UserRole))
+        if not selected:
+            return
+        if ctx.game == game_mode.PIRATE:
+            command, path = GUICommandType.LaunchPirateInstance, pirate_path_input
+        else:
+            command, path = GUICommandType.LaunchInstance, game_path_input
+        send_queue.put(GUICommand(command, (selected, path.text().strip())))
 
     # Resolve game path: saved setting > auto-detect
     _saved_path = ctx.settings.get_setting('game_path') if ctx.settings else None
@@ -453,31 +450,45 @@ def build_launcher_tab(ctx):
     game_path_input.setVisible(False)
     ctx.widget_tags['GamePath'] = game_path_input
 
+    _saved_pirate_path = ctx.settings.get_setting('pirate_game_path') if ctx.settings else None
+    _pirate_install = find_pirate_install(_saved_pirate_path)
+    _resolved_pirate_path = str(configure_pirate_install(_pirate_install)) if _pirate_install else ""
+    pirate_path_input = QLineEdit(_resolved_pirate_path)
+    pirate_path_input.setReadOnly(True)
+    pirate_path_input.setVisible(False)
+    ctx.widget_tags['PirateGamePath'] = pirate_path_input
+
     def _show_settings_dialog():
         dlg = QDialog(ctx.window)
         dlg.setWindowTitle(tl('settings'))
         dlg.setModal(True)
         dlg_layout = QVBoxLayout(dlg)
-        dlg_layout.addWidget(QLabel(tl('game_path')))
+        if ctx.game == game_mode.PIRATE:
+            label, setting, stored = tl('pirate_game_path'), 'pirate_game_path', pirate_path_input
+            configure = configure_pirate_install
+        else:
+            label, setting, stored = tl('game_path'), 'game_path', game_path_input
+            configure = configure_game_install
+        dlg_layout.addWidget(QLabel(label))
         path_row = QHBoxLayout()
-        path_input = QLineEdit(game_path_input.text())
+        path_input = QLineEdit(stored.text())
         path_input.setReadOnly(True)
         path_row.addWidget(path_input)
         def _pick():
-            path = QFileDialog.getExistingDirectory(ctx.window, tl('game_path'))
+            path = QFileDialog.getExistingDirectory(ctx.window, label)
             if path:
                 # Qt returns forward slashes even on Windows; normalize to the
                 # platform's native separators before storing/handing to wizlaunch.
                 try:
-                    path = str(configure_game_install(path))
+                    path = str(configure(path))
                 except ValueError as exc:
-                    QMessageBox.warning(ctx.window, tl('game_path'), str(exc))
+                    QMessageBox.warning(ctx.window, label, str(exc))
                     return
                 path_input.setText(path)
-                game_path_input.setText(path)
+                stored.setText(path)
                 if ctx.settings:
-                    ctx.settings.set_setting('game_path', path)
-        path_row.addWidget(launcher_icon_btn(ctx, svgs['folder'], tl('game_path'), _pick))
+                    ctx.settings.set_setting(setting, path)
+        path_row.addWidget(launcher_icon_btn(ctx, svgs['folder'], label, _pick))
         dlg_layout.addLayout(path_row)
         dlg.adjustSize()
         dlg.exec()
@@ -489,6 +500,8 @@ def build_launcher_tab(ctx):
     launcher_action_row.addWidget(ctx.registry.action_icon_btn(svgs['gear'], tl('settings'), _show_settings_dialog))
     launcher_action_row.addStretch()
     launcher_layout.addLayout(launcher_action_row)
+
+    ctx.on_game_change += [_rebuild_hooked_clients_list, _refresh_account_eligibility]
 
     # Request account list from backend on startup
     send_queue.put(GUICommand(GUICommandType.LoadAccounts))
