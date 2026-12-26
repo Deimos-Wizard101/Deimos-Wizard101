@@ -358,12 +358,16 @@ fn mac_game_argv(argv: &[String]) -> bool {
     let Some(mut executable) = args.next() else { return false };
     // Direct Wine can retain its native loader as argv[0]. Only accept its
     // immediate executable operand, never an arbitrary later mention of the game.
+    let mut loader = false;
     for _ in 0..2 {
         if !native_wine_loader(executable) { break; }
         let Some(next) = args.next() else { return false };
         executable = next;
+        loader = true;
     }
-    is_game(executable)
+    // Pirate101 is 32-bit, so the 64-bit loader starts it as another process
+    // instead of becoming the game itself.
+    exe_game(executable).is_some_and(|g| !loader || *g != game::PIRATE101)
 }
 
 #[cfg(any(target_os = "macos", test))]
