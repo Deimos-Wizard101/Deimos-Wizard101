@@ -111,7 +111,7 @@ else:
         logger.error(f"{caption}: {text}")
         return 0
 
-tool_version: str = "3.14.1"
+tool_version: str = "3.15.0"
 tool_name: str = "Deimos"
 tool_author: str = "Deimos-Wizard101"
 repo_name: str = tool_name + "-Wizard101"
