@@ -1058,6 +1058,7 @@ def zone_objects(zone: str) -> list[tuple[int, XYZ]]:
             from wizwalker.utils import get_wiz_install
 
             from src import game_templates as templates
+            from src.entity_collision import _vector_xyz
 
             if templates._load():
                 options = SerializerOptions()
@@ -1071,8 +1072,8 @@ def zone_objects(zone: str) -> list[tuple[int, XYZ]]:
                         if inst is None:
                             continue
                         try:
-                            loc = inst["m_location"]
-                            out.append((int(inst["m_templateID.m_full"]) & 0xFFFFFFFF, XYZ(loc.x, loc.y, loc.z)))
+                            out.append((int(inst["m_templateID.m_full"]) & 0xFFFFFFFF,
+                                        XYZ(*_vector_xyz(inst["m_location"]))))
                         except Exception:
                             continue
         except Exception as e:

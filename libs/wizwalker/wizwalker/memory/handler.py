@@ -61,6 +61,7 @@ from .hooks import (
     ServerMoveSnapbackHook,
     CalescentTrackerActiveHook,
     CalescentTrackerPositionHook,
+    CameraWheelHook,
     MemoryHook
 )
 from .memory_reader import MemoryReader, Primitive
@@ -1010,6 +1011,56 @@ class HookHandler(MemoryReader):
             raise HookNotActive(CalescentTrackerPositionHook)
 
         return addr
+
+    async def activate_camera_wheel_hook(self):
+        """
+        Activate camera wheel hook, it does nothing until limits are set
+        """
+        if self._check_if_hook_active(CameraWheelHook):
+            raise HookAlreadyActivated("Camera wheel")
+
+        await self._check_for_autobot()
+
+        camera_wheel_hook = CameraWheelHook(self)
+        await camera_wheel_hook.hook()
+
+        self._active_hooks[CameraWheelHook] = camera_wheel_hook
+        self._base_addrs["wheel_limits"] = camera_wheel_hook.wheel_limits
+
+    async def deactivate_camera_wheel_hook(self):
+        """
+        Deactivate camera wheel hook
+        """
+        if not self._check_if_hook_active(CameraWheelHook):
+            raise HookNotActive("Camera wheel")
+
+        hook = self._active_hooks.pop(CameraWheelHook)
+        await hook.unhook()
+
+        del self._base_addrs["wheel_limits"]
+
+    async def read_camera_wheel_limits(self) -> tuple[int, float, float]:
+        """
+        Read the camera address, min and max the wheel is limited to
+        """
+        addr = self._base_addrs.get("wheel_limits")
+        if addr is None:
+            raise HookNotActive("Camera wheel")
+
+        return struct.unpack("<Qff", await self.read_bytes(addr, 16))
+
+    async def write_camera_wheel_limits(self, camera_address: int, minimum: float, maximum: float):
+        """
+        Limit the wheel to a distance range while the given camera is used
+        """
+        addr = self._base_addrs.get("wheel_limits")
+        if addr is None:
+            raise HookNotActive("Camera wheel")
+
+        # The hook ignores the limits while the camera does not match.
+        await self.write_bytes(addr, struct.pack("<Q", 0))
+        await self.write_bytes(addr + 8, struct.pack("<ff", minimum, maximum))
+        await self.write_bytes(addr, struct.pack("<Q", camera_address))
 
     async def activate_movement_teleport_hook(
             self, *, wait_for_ready: bool = False, timeout: float = None

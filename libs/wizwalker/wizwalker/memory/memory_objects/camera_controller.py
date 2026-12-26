@@ -1,11 +1,14 @@
+import math
 from typing import Optional, Union
 
 from wizwalker import utils
-from wizwalker import XYZ, Orient
+from wizwalker import XYZ, Orient, HookAlreadyActivated, HookNotActive
 from wizwalker.memory.memory_object import Primitive, MemoryObject, DynamicMemoryObject
 from wizwalker.memory.memory_objects.gamebryo_camera import DynamicGamebryoCamera
 
 from .client_object import DynamicClientObject, ClientObject
+
+FLOAT32_MAX = 3.4028234663852886e38
 
 
 class CameraController(MemoryObject):
@@ -131,6 +134,80 @@ class ElasticCameraController(CameraController):
 
     async def write_min_distance(self, min_distance: float):
         await self.write_value_to_offset(332, min_distance, Primitive.float32)
+
+    async def distance_bounds(self) -> tuple[float, float]:
+        """
+        The min and max distance the camera can be zoomed to
+        """
+        try:
+            camera_address, minimum, maximum = await self.hook_handler.read_camera_wheel_limits()
+        except HookNotActive:
+            pass
+        else:
+            if camera_address == await self.read_base_address():
+                return minimum, maximum
+
+        return await self.min_distance(), await self.max_distance_target()
+
+    async def set_distances(
+        self,
+        *,
+        distance: float = None,
+        minimum: float = None,
+        maximum: float = None,
+        limit_wheel: bool = False,
+    ):
+        """
+        Set the camera distance and its bounds, leaving out what should not change
+
+        Keyword Args:
+            distance: Distance to zoom to, widens a bound that is not given
+            minimum: Closest distance
+            maximum: Furthest distance
+            limit_wheel: If the scroll wheel should use these bounds over the game's
+        """
+        for value in (distance, minimum, maximum):
+            if value is not None and not (math.isfinite(value) and 0 < value <= FLOAT32_MAX):
+                raise ValueError("Camera distances must be positive numbers")
+
+        if limit_wheel:
+            low, high = await self.distance_bounds()
+        else:
+            low, high = await self.min_distance(), await self.max_distance_target()
+
+        if minimum is not None:
+            low = minimum
+        elif distance is not None:
+            low = min(low, distance)
+
+        if maximum is not None:
+            high = maximum
+        elif distance is not None:
+            high = max(high, distance)
+
+        if not low <= high:
+            raise ValueError("Minimum camera distance is greater than the maximum")
+        if distance is not None and not low <= distance <= high:
+            raise ValueError("Camera distance is outside of the minimum and maximum")
+
+        target = await self.distance_target() if distance is None else distance
+        bounded_target = max(low, min(target, high))
+
+        # First, so a client the hook does not fit keeps its camera untouched.
+        if limit_wheel:
+            try:
+                await self.hook_handler.activate_camera_wheel_hook()
+            except HookAlreadyActivated:
+                pass
+            await self.hook_handler.write_camera_wheel_limits(await self.read_base_address(), low, high)
+
+        # The game eases max_distance toward max_distance_target each frame.
+        await self.write_max_distance_target(high)
+        await self.write_max_distance(high)
+        await self.write_min_distance(low)
+        if distance is not None or bounded_target != target:
+            await self.write_distance_target(bounded_target)
+            await self.write_distance(bounded_target)
 
 
 class DynamicCameraController(DynamicMemoryObject, CameraController):
