@@ -7,8 +7,7 @@ while the client runs on the host under Steam/Proton, so an unsandboxed format
 is a hard requirement.
 
 `AppRun` pins `QT_QPA_PLATFORM=xcb` and bundles `xdotool`. Those two are what
-make the Hyprland-verified behaviour carry to other desktops; see
-`scripts/linux/de_check.py` to confirm a given desktop before shipping to it.
+make the Hyprland-verified behaviour carry to other desktops.
 
 Build inputs still needed:
 

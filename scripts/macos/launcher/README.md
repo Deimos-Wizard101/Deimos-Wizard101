@@ -32,10 +32,6 @@ site-packages plus the native-backend dirs and the folder holding `zhol.so`:
     $PWD/../../../src/linux_backend:$PWD/../../../libs/wizwalker:\
     $PWD/../../../libs/wizsprinter:<dir-with-zhol.so>"
 
-    # Prove attach works:
-    ./target/release/deimos-launcher ../macos_attach_test.py
-
-    # Run the app the same way (once PyQt6 etc. are in the venv):
     ./target/release/deimos-launcher ../../../Deimos.py
 
 If libpython isn't found at runtime, point `DYLD_LIBRARY_PATH` or `PYTHONHOME` at
@@ -80,4 +76,3 @@ for AppKit focus + the overlay's native NSWindow).
   enforced, so the many third-party dylibs (zhol.so, PyQt6, numpy, …) load. The
   `cs.disable-library-validation` entitlement is included belt-and-suspenders in
   case a hardened-runtime signature is used later.
-- This is the macOS equivalent of `scripts/linux/run_native.sh`.
