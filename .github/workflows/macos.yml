@@ -17,6 +17,12 @@ jobs:
   macos:
     runs-on: macos-15
 
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # keystone has no arm64 wheel and its build predates CMake 4, which refuses
+      # it without this. The build ignores that failure, hence the import below.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -28,7 +34,9 @@ jobs:
       run: uv python install
 
     - name: Install dependencies
-      run: uv sync --group dev
+      run: |
+        uv sync --group dev
+        uv run --no-sync python -c 'import keystone'
 
     # zhol is not a declared dependency: it is a pyo3 extension built from its
     # own repo. cargo produces libzhol.dylib; the Python import needs zhol.so.
