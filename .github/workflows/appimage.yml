@@ -31,8 +31,14 @@ jobs:
     - name: Install dependencies
       run: uv sync --group dev
 
-    - name: Install xdotool
-      run: sudo apt-get update && sudo apt-get install -y xdotool
+    # The xcb libraries are what Qt's X11 plugin loads; PyInstaller can only
+    # bundle the ones the runner has.
+    - name: Install xdotool and Qt's X11 libraries
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xdotool xvfb libxkbcommon-x11-0 libxcb-cursor0 \
+          libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+          libxcb-shape0 libxcb-util1 libxcb-xkb1
 
     # zhol is not a declared dependency: it is a pyo3 extension built from its
     # own repo. cargo produces libzhol.so; the Python import needs zhol.so.
@@ -61,8 +67,6 @@ jobs:
     - name: Verify it starts
       run: |
         appimage="$(ls dist/Deimos-*-x86_64.AppImage)"
-        # No display on the runner, so a real launch is out; confirm the bundle
-        # is well-formed and its entrypoint resolves.
         "$appimage" --appimage-extract >/dev/null
         test -x squashfs-root/AppRun
         test -x squashfs-root/usr/bin/Deimos
@@ -70,7 +74,16 @@ jobs:
         for so in zhol.so kinif.so wizlaunch.so; do
           find squashfs-root -name "$so" | grep -q . || { echo "missing $so"; exit 1; }
         done
-        echo "AppImage structure OK"
+        # Comes with the graphics driver on a desktop, so it is not bundled.
+        sudo apt-get install -y libegl1 libgl1
+        # A missing module only shows at startup. Without a game Deimos waits
+        # for one, so still running when time runs out (124) is the good outcome.
+        # A mounted AppImage is read-only, so the extracted copy is too.
+        chmod -R a-w squashfs-root
+        code=0
+        xvfb-run -a timeout 40 squashfs-root/AppRun || code=$?
+        [ "$code" -eq 124 ] || { echo "Deimos exited with $code"; exit 1; }
+        echo "AppImage OK"
 
     - name: Upload artifact
       uses: actions/upload-artifact@v4

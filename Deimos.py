@@ -272,7 +272,8 @@ check_for_updates = _json_settings.get("check_for_updates", check_for_updates)
 auto_install_updates = _json_settings.get("auto_install_updates", auto_install_updates)
 
 while True:
-    if hasattr(sys, "_MEIPASS"):
+    # An AppImage is read-only and a macOS app is signed, so those keep their bundled copies.
+    if hasattr(sys, "_MEIPASS") and sys.platform == "win32":
         folder_path = os.path.join(
             sys._MEIPASS, "wizwalker/extensions/wizsprinter/traversalData"
         )

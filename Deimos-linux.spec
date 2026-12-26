@@ -5,13 +5,18 @@
 # version resource, which are PE-only; and the Linux native extensions plus the
 # pymem shim are bundled explicitly.
 import os
+import sys
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
+sys.path.insert(0, os.path.join('scripts', 'macos'))
+from collect_wizwalker import collect_wizwalker
+
+# collect_submodules would import wizwalker, which fails here without pymem and
+# leaves all of it out with only a warning.
+walker_modules, walker_data, walker_binaries = collect_wizwalker(sys.path)
+
 hiddenimports = (
-    collect_submodules('wizwalker')
-    + collect_submodules('wizwalker.extensions.wizsprinter')
-    + collect_submodules('wizwalker.extensions.wizsprinter.combat_backends')
-    + collect_submodules('wizsprinter')
+    walker_modules
     + collect_submodules('lark')
     + collect_submodules('piratepacer')
 )
@@ -22,10 +27,7 @@ datas = [
 ]
 # piratepacer ships its fallback type dump as package data.
 datas += collect_data_files('piratepacer')
-for pkg in ('wizwalker.extensions.wizsprinter',
-            'wizwalker.extensions.wizsprinter.combat_backends'):
-    datas += collect_data_files(pkg)
-    datas += collect_data_files(pkg, include_py_files=True)
+datas += walker_data
 
 # The zhol-backed pymem shim is imported by module name, not by path, so it has
 # to be inside the bundle rather than on PYTHONPATH.
@@ -37,7 +39,7 @@ _native = os.environ.get(
     'DEIMOS_NATIVE_DIR',
     os.path.expanduser('~/.local/share/Deimos-linux/py'),
 )
-binaries = []
+binaries = list(walker_binaries)
 for _so in ('zhol.so', 'kinif.so', 'wizlaunch.so'):
     _p = os.path.join(_native, _so)
     if os.path.exists(_p):

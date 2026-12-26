@@ -19,7 +19,7 @@ walker_modules, walker_data, walker_binaries = collect_wizwalker(sys.path)
 hidden += walker_modules
 data += walker_data
 binaries += walker_binaries
-for package in ('lark', 'katsuba', 'wiztype', 'keystone'):
+for package in ('lark', 'katsuba', 'wiztype', 'keystone', 'piratepacer'):
     hidden += collect_submodules(package)
     data += collect_data_files(package, include_py_files=package.startswith('wizwalker.extensions'))
     binaries += collect_dynamic_libs(package)
