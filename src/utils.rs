@@ -40,9 +40,10 @@ pub fn ki_crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
 
 /// Extracts the revision identifier from a patch URL.
 ///
-/// Patch URLs contain `WizPatcher/<revision>/...`; this returns `<revision>`.
+/// Patch URLs contain `WizPatcher/<revision>/...`, or `PiratePatcher/...` for
+/// Pirate101; this returns `<revision>`.
 pub fn revision_from_url(url: &str) -> Result<String, WizPatchError> {
-    let marker = "WizPatcher/";
+    let marker = "Patcher/";
     let start = url
         .find(marker)
         .ok_or_else(|| WizPatchError::NoRevision(url.to_string()))?
@@ -88,5 +89,7 @@ mod tests {
     fn extracts_revision() {
         let url = "http://example.com/WizPatcher/V_r777777.WizardDev/Live/_FileList.bin";
         assert_eq!(revision_from_url(url).unwrap(), "V_r777777.WizardDev");
+        let url = "http://example.com/PiratePatcher/V_r816418.PirateDev/LatestBuild";
+        assert_eq!(revision_from_url(url).unwrap(), "V_r816418.PirateDev");
     }
 }
