@@ -19,6 +19,15 @@ import time
 
 LOGIN_PATTERN = "41 B1 01 45 33 C0 48 8D 55 CF 48 8B 0D"
 DEFAULT_LOGIN_WAIT = "600" if sys.platform == "darwin" else "180"
+# Reads an account flag off the game client, so it names the global holding it.
+CLIENT_PATTERN = "48 8B ?? ?? ?? ?? ?? 48 8B ?? 80 B8 ?? ?? ?? ?? 00 74 ?? 4C 8B"
+# GameClient.user_id, populated by MSG_USER_VALIDATE before character selection
+# (not the character GID).
+USER_ID_OFFSET = 0x21258
+AUTHENTICATION_TIMEOUT = 45
+# zhol caches the module list on first use, which must not happen while Wine is
+# still loading libraries into the new client.
+DEFAULT_MODULE_SETTLE = "6"
 HOOK_PATTERN = "?? ?? ?? ?? ?? ?? ?? 48 8B 01 ?? ?? ?? ?? ?? ?? ?? FF 50 70 84"
 
 PIRATE_EXE = "Pirate.exe"
@@ -79,14 +88,16 @@ def _dispatch_macos_ui(process, site, code, timeout):
         process.write_code(site, original)
 
 
-def _wait_for_login(process, data, timeout):
+def _user_id(process, client_global):
+    client = struct.unpack("<Q", process.read_bytes(client_global, 8))[0]
+    if not client:
+        return 0
+    return struct.unpack("<Q", process.read_bytes(client + USER_ID_OFFSET, 8))[0]
+
+
+def _wait_for_login(process, client_global, timeout):
     deadline = time.monotonic() + timeout
-    while True:
-        client = struct.unpack("<Q", process.read_bytes(data, 8))[0]
-        # GameClient.user_id uses this account-level field, populated by
-        # MSG_USER_VALIDATE before character selection (not the character GID).
-        if client and any(process.read_bytes(client + 0x21258, 8)):
-            return
+    while not _user_id(process, client_global):
         if time.monotonic() >= deadline:
             raise RuntimeError("login command ran but the game did not confirm authentication; check the game for a login error")
         time.sleep(0.1)
@@ -213,6 +224,8 @@ def login(pid, username, password, game="wizard101"):
     if game == "pirate101":
         timeout = float(os.environ.get("WIZLAUNCH_LOGIN_WAIT", DEFAULT_LOGIN_WAIT))
         return _pirate_login(process, username, password, timeout)
+    if sys.platform == "darwin":
+        time.sleep(float(os.environ.get("WIZLAUNCH_MODULE_SETTLE", DEFAULT_MODULE_SETTLE)))
     module = process.module("WizardGraphicalClient.exe")
     if module is None:
         raise RuntimeError("WizardGraphicalClient.exe module not found")
@@ -235,6 +248,12 @@ def login(pid, username, password, game="wizard101"):
         instruction = process.read_bytes(site, 7)
         if instruction[0] not in (0x48, 0x49) or instruction[1] != 0x8B or instruction[2] & 0xC0 != 0x80 or instruction[2] & 7 == 4:
             raise RuntimeError("login hook instruction is not the expected base+disp32 load")
+    if sys.platform == "darwin":
+        hits = process.pattern_scan(CLIENT_PATTERN, base, size)
+        if len(hits) != 1:
+            raise RuntimeError("game client pattern did not match exactly once")
+        address = base + hits[0]
+        client_global = address + 7 + struct.unpack("<i", process.read_bytes(address + 3, 4))[0]
     # A window exists well before Proton finishes constructing the game client.
     deadline = time.monotonic() + float(os.environ.get("WIZLAUNCH_CLIENT_WAIT", DEFAULT_LOGIN_WAIT))
     while not any(process.read_bytes(data, 8)):
@@ -264,7 +283,7 @@ def login(pid, username, password, game="wizard101"):
             release_credentials = False
             _dispatch_macos_ui(process, site, bytes(code), timeout)
             release_credentials = True
-            _wait_for_login(process, data, timeout)
+            _wait_for_login(process, client_global, min(timeout, AUTHENTICATION_TIMEOUT))
         elif not process.rpc_via_hijack(site, bytes(code), 7, 0, timeout * 1000):
             raise RuntimeError("timed out waiting for the login dispatcher")
     finally:

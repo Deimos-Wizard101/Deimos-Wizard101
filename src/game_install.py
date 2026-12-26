@@ -3,6 +3,8 @@ import os
 import sys
 from pathlib import Path
 
+from piratepacer.install import configure_pirate_install
+
 
 GAME_EXE = "wizardgraphicalclient.exe"
 _configured_env = {}
@@ -41,10 +43,10 @@ def _game_root(path):
     return None
 
 
-def _mac_apps():
+def _mac_apps(app_name="wizard101"):
     for root in (Path("/Applications"), Path.home() / "Applications"):
         if root.is_dir():
-            yield from sorted(p for p in root.glob("*.app") if "wizard101" in p.name.lower())
+            yield from sorted(p for p in root.glob("*.app") if app_name in p.name.lower())
 
 
 def find_game_install(saved_path=None):
@@ -82,13 +84,26 @@ def configure_game_install(path):
     if game is None:
         raise ValueError(f"WizardGraphicalClient.exe not found in {path}")
     os.environ["WIZLAUNCH_GAME_PATH"] = str(game)
+    _use_mac_runtime(path, game, "wizard101")
+    return game
+
+
+def configure_pirate_game(path):
+    """Like configure_game_install, since each game's app brings its own Wine."""
+    game = configure_pirate_install(path)
+    if sys.platform == "darwin":
+        _use_mac_runtime(path, game, "pirate101")
+    return game
+
+
+def _use_mac_runtime(path, game, app_name):
     # A bundle may keep the actual bottle in Application Support, so inspect
     # both the chosen bundle and the resolved drive before looking elsewhere.
     prefix = next((p.parent for p in game.resolve().parents if p.name == "drive_c"), None)
     bundle = next((p for p in game.parents if p.suffix == ".app"), None)
     if Path(path).suffix == ".app":
         bundle = Path(path)
-    apps = [bundle] if bundle else list(_mac_apps())
+    apps = [bundle] if bundle else list(_mac_apps(app_name))
     if prefix and "CrossOver/Bottles" in str(prefix):
         apps = [Path("/Applications/CrossOver.app"), Path.home() / "Applications/CrossOver.app"]
     runner = None
@@ -116,4 +131,3 @@ def configure_game_install(path):
     if selected_prefix:
         _set_runtime_env("CX_BOTTLE", Path(selected_prefix).name)
         _set_runtime_env("CX_BOTTLE_PATH", Path(selected_prefix).parent)
-    return game

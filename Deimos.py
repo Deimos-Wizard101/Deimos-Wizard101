@@ -27,6 +27,7 @@ from loguru import logger
 from pypresence import AioPresence
 from wizwalker import XYZ, HotkeyListener, Keycode, ModifierKeys, Orient, utils
 from wizwalker.client_handler import Client, ClientHandler
+from wizwalker.errors import HookNotActive, HookNotReady
 from wizwalker.extensions.scripting import teleport_to_friend_from_list
 from wizwalker.extensions.wizsprinter.pirate_combat import PirateAutoCombat, playstyle as pirate_playstyle
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat
@@ -63,11 +64,10 @@ from src.pirate_potions import PiratePotionDrinker
 from src.pirate_sigil import PirateSigilFarmer
 from src.settings_manager import DeimosSettings
 from src import app_dirs
-from src.game_install import configure_game_install
+from src.game_install import configure_game_install, configure_pirate_game
 from piratepacer import GAME_ID as PIRATE_GAME_ID, GAME_NAME as PIRATE_GAME_NAME
 from piratepacer.client import PirateClient
 from piratepacer.install import (
-    configure_pirate_install,
     ensure_freecam_bindings,
     find_pirate_install,
 )
@@ -435,7 +435,7 @@ async def _check_for_updates(manual: bool = False):
     if updater.is_newer(info.version, tool_version):
         if not info.exe_url:
             logger.warning(
-                f"v{info.version} is available but has no downloadable exe asset."
+                f"v{info.version} is available but has no download for this platform."
             )
             if manual:
                 gui_send_queue.put(
@@ -605,6 +605,15 @@ async def xyz_sync(
         await asyncio.sleep(0.3)
 
 
+async def quest_arrow_position(client: Client) -> XYZ:
+    try:
+        if await client.is_calescent_tracker_active():
+            return await client.calescent_tracker_position.position()
+    except (HookNotActive, HookNotReady):
+        pass
+    return await client.quest_position.position()
+
+
 async def navmap_teleport(
     foreground_client: wizwalker.Client,
     background_clients: list[Client],
@@ -618,7 +627,22 @@ async def navmap_teleport(
     # collision-valid point and walks any remaining gap to a walk-reachable target.
     async def client_navmap_teleport(client: Client, xyz: XYZ = None):
         if not xyz:
-            xyz = await client.calescent_tracker_position.position() if await client.is_calescent_tracker_active() else await client.quest_position.position()
+            xyz = await quest_arrow_position(client)
+        from src.quest_targets import describe_active_goal, teleport_to_goal
+
+        if debug:
+            goal = await describe_active_goal(client)
+            if goal:
+                logger.debug(f"[quest] {client.title}: {goal}")
+        if abs(xyz.x) < 1 and abs(xyz.y) < 1 and abs(xyz.z) < 1:
+            # no arrow (most collect goals), use the quest data instead of teleporting to 0, 0, 0
+            try:
+                if await teleport_to_goal(client):
+                    return
+            except Exception as e:
+                logger.debug(f"[quest] {client.title}: no-arrow quest TP failed ({e})")
+            logger.info(f"[quest] {client.title}: no quest arrow and nothing in the quest data to go to")
+            return
         await collision_tp(client, xyz)
 
     if debug:
@@ -738,10 +762,7 @@ async def tool_finish():
                 client_object = await p.body.parent_client_object()
                 await camera.write_attached_client_object(client_object)
                 await camera.write_check_collisions(True)
-                await camera.write_distance_target(300.0)
-                await camera.write_distance(300.0)
-                await camera.write_min_distance(150.0)
-                await camera.write_max_distance(450.0)
+                await camera.set_distances(distance=300.0, minimum=150.0, maximum=450.0)
                 await camera.write_zoom_resolution(150.0)
             await p.body.write_scale(1.0)
         except Exception:
@@ -3853,25 +3874,47 @@ async def main():
                             if client := target_client():
                                 camera = await elastic_camera(client)
                                 current_zoom = await camera.distance()
-                                current_min = await camera.min_distance()
-                                current_max = await camera.max_distance()
-                                distance_input = param_input(
-                                    com.data["Distance"], current_zoom
-                                )
-                                min_input = param_input(com.data["Min"], current_min)
-                                max_input = param_input(com.data["Max"], current_max)
-                                logger.debug(
-                                    f"Setting camera distance to {distance_input}, min={min_input}, max={max_input}"
-                                )
-                                if com.data["Distance"]:
-                                    await camera.write_distance_target(distance_input)
-                                    await camera.write_distance(distance_input)
-                                if com.data["Min"]:
-                                    await camera.write_min_distance(min_input)
-                                    if not pirate_mode():
-                                        await camera.write_zoom_resolution(min_input)
-                                if com.data["Max"]:
-                                    await camera.write_max_distance(max_input)
+                                if pirate_mode():
+                                    current_min = await camera.min_distance()
+                                    current_max = await camera.max_distance()
+                                    distance_input = param_input(
+                                        com.data["Distance"], current_zoom
+                                    )
+                                    min_input = param_input(com.data["Min"], current_min)
+                                    max_input = param_input(com.data["Max"], current_max)
+                                    logger.debug(
+                                        f"Setting camera distance to {distance_input}, min={min_input}, max={max_input}"
+                                    )
+                                    if com.data["Distance"]:
+                                        await camera.write_distance_target(distance_input)
+                                        await camera.write_distance(distance_input)
+                                    if com.data["Min"]:
+                                        await camera.write_min_distance(min_input)
+                                    if com.data["Max"]:
+                                        await camera.write_max_distance(max_input)
+                                else:
+                                    current_min, current_max = await camera.distance_bounds()
+                                    try:
+                                        distance_input = (
+                                            param_input(com.data["Distance"], current_zoom)
+                                            if com.data["Distance"] else None
+                                        )
+                                        min_input = (
+                                            param_input(com.data["Min"], current_min)
+                                            if com.data["Min"] else None
+                                        )
+                                        max_input = (
+                                            param_input(com.data["Max"], current_max)
+                                            if com.data["Max"] else None
+                                        )
+                                        await camera.set_distances(
+                                            distance=distance_input, minimum=min_input,
+                                            maximum=max_input, limit_wheel=True
+                                        )
+                                    except ValueError as error:
+                                        logger.warning(f"Invalid camera distance settings: {error}")
+                                    except Exception as error:
+                                        logger.opt(exception=error).warning("Could not apply camera distance settings")
                         case deimosgui.GUICommandType.PopulateCamera:
                             if not selected_clients():
                                 logger.info(
@@ -3888,8 +3931,11 @@ async def main():
                                 ) = await camera.orientation()
                                 elastic = await elastic_camera(client)
                                 current_zoom = await elastic.distance()
-                                current_min = await elastic.min_distance()
-                                current_max = await elastic.max_distance()
+                                if pirate_mode():
+                                    current_min = await elastic.min_distance()
+                                    current_max = await elastic.max_distance()
+                                else:
+                                    current_min, current_max = await elastic.distance_bounds()
                                 gui_send_queue.put(
                                     deimosgui.GUICommand(
                                         deimosgui.GUICommandType.UpdateWindow,
@@ -4489,7 +4535,7 @@ async def main():
                                     "Pirate101 install not found; set its path in the Launcher settings."
                                 )
                                 continue
-                            pirate_path = str(configure_pirate_install(install))
+                            pirate_path = str(configure_pirate_game(install))
                             already_managed = _build_hooked_clients_info()["active_accounts"]
                             nicknames = [n for n in nicknames if n not in already_managed]
                             if not nicknames:
@@ -4716,7 +4762,7 @@ async def main():
                                     )
                                     if install is None:
                                         raise RuntimeError("Pirate101 install not found")
-                                    pirate_path = str(configure_pirate_install(install))
+                                    pirate_path = str(configure_pirate_game(install))
                                     prepare_pirate_freecam(install)
                                     await asyncio.sleep(1)
                                     new_handle = await asyncio.to_thread(
@@ -4759,7 +4805,7 @@ async def main():
                             _send_hooked_clients_update()
                             # Relaunch via wizlaunch (credentials stay in Rust)
                             try:
-                                game_path = str(utils.get_wiz_install())
+                                game_path = str(configure_game_install(utils.get_wiz_install()))
                                 await asyncio.sleep(1)
                                 new_handle = await asyncio.to_thread(
                                     wizlaunch.launch_instance, nickname, game_path

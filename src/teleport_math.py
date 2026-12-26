@@ -385,7 +385,44 @@ async def _resolve_player_radius(client: Client, zone_name: str) -> float:
 # teleporter trigger volumes (e.g. AZ-TELEPORT-…) carry no solid-collision file yet
 # still rubber-band you, so a geometrically-clear landing can be rejected. When that
 # happens we step back along the approach line until we're clear of the object.
-_RETREAT_STEPS = (70.0, 140.0, 230.0, 350.0, 520.0)
+_RETREAT_STEPS = (110.0, 230.0, 400.0)
+
+# the quest helper thread keeps the goal location at +0xCFC (what wizwalker's quest hook reads)
+# and how many zones away the goal is at +0xD08. 0 means the goal is in this zone, more means the
+# arrow is pointing at the door out of it
+_QUEST_HOPS_OFFSET = 0xD08 - 0xCFC
+
+
+LOAD_SETTLE = 1.0  # the zone keeps loading in for a bit after the loading screen, teleporting right away tends to bounce
+
+
+async def wait_for_load(client: Client, timeout: float = 60.0, settle: float = LOAD_SETTLE) -> bool:
+    # if there's a loading screen wait for it to finish, then settle seconds more. True if there was one
+    waited, elapsed = False, 0.0
+    while elapsed < timeout:
+        try:
+            if not await client.is_loading():
+                break
+        except Exception:
+            return waited
+        waited = True
+        await asyncio.sleep(0.1)
+        elapsed += 0.1
+    if waited:
+        await asyncio.sleep(settle)
+    return waited
+
+
+async def quest_zone_hops(client: Client):
+    # how many zones away the quest goal is (0 = this zone so the quest position is the goal,
+    # 1+ = it's the door toward it), None if it can't be read
+    from wizwalker.memory.memory_object import Primitive
+
+    try:
+        hops = await client.quest_position.read_value_from_offset(_QUEST_HOPS_OFFSET, Primitive.int32)
+    except Exception:
+        return None
+    return hops if 0 <= hops < 64 else None
 
 
 # navmap_tp's check_sigma default: "still within this many units of where we started"
@@ -462,7 +499,9 @@ async def _teleport_once_verified(client: Client, dest: XYZ, anchor: XYZ,
     if not await is_free(client):
         return False
     await client.reset_server_teleport_snapback()
-    await client.teleport(dest)
+    if not await client.teleport(dest, nudge=True):
+        logger.debug(f"[collision_tp] {client.title}: the game never applied the teleport to {dest}")
+        return False
     return await _arrived(client, dest, anchor, zone_before)
 
 
@@ -481,8 +520,7 @@ async def _retreat_toward(client: Client, dest: XYZ, anchor: XYZ,
             f"[collision_tp] {client.title}: destination bounced; retreating {back:.0f}u "
             f"toward start -> {point}"
         )
-        await client.teleport(point)
-        if await _arrived(client, point, anchor, zone_before):
+        if await _teleport_once_verified(client, point, anchor, zone_before):
             return True
     return False
 
@@ -641,7 +679,35 @@ async def prewarm_zone(client: Client, zone_name: str = None) -> None:
         logger.debug(f"[prewarm] skipped ({e!r})")
 
 
-async def collision_tp(client: Client, xyz: XYZ = None, leader_client: Client = None):
+async def strict_landing(client: Client, target_xyz: XYZ):
+    # where the strict collision solve would land for the target (every volume around it counts).
+    # collision_tp uses it when the game refuses a landing right away, this is for when the refusal
+    # comes late (it can take a second or more)
+    try:
+        from src.collision import CollisionWorld, get_collision_data
+        from src.collision_math import find_walkable_teleport_point
+        from src import entity_collision
+
+        zone_name = await client.zone_name()
+        player_radius = await _resolve_player_radius(client, zone_name)
+        world = CollisionWorld()
+        world.load(await get_collision_data(client, zone_name))
+
+        def _solve():
+            extra_shapes = entity_collision.build_zone_static_shapes(zone_name, None)
+            return find_walkable_teleport_point(
+                world, zone_name, target_xyz, extra_shapes=extra_shapes,
+                player_radius=player_radius, strict=True,
+            )
+
+        point, _reason = await asyncio.to_thread(_solve)
+        return point
+    except Exception as e:
+        logger.debug(f"[collision_tp] {client.title}: strict solve errored ({e!r})")
+        return None
+
+
+async def collision_tp(client: Client, xyz: XYZ = None, leader_client: Client = None, door: bool = None):
     """Teleport by solving the zone's collision geometry — a single, decisive teleport.
 
     Loads the zone collision data, computes (in a 2D slice at the target's height)
@@ -653,14 +719,27 @@ async def collision_tp(client: Client, xyz: XYZ = None, leader_client: Client = 
     outside the loaded area of interest, or a solve/teleport error — does it fall back
     to the proven navmap_tp. Debug logs report exactly which path ran.
     """
+    if await wait_for_load(client):
+        logger.debug(f"[collision_tp] {client.title}: waited for the loading screen before teleporting")
     if not await is_free(client):
         return
 
     target_xyz = xyz if xyz is not None else await client.quest_position.position()
     starting_xyz = await client.body.position()
+    # a quest target in another zone is the door toward it and the exact spot gets refused
+    # (the door's own volume), so go straight to the strict solve that lands just short of it
+    hops = None
+    if door is None:  # not given, it's a door if the quest helper says the goal is in another zone
+        try:
+            if calc_Distance(await client.quest_position.position(), target_xyz) <= 1.0:
+                hops = await quest_zone_hops(client)
+        except Exception:
+            hops = None
+        door = bool(hops)
     logger.debug(
         f"[collision_tp] {client.title}: target {target_xyz} in '{await client.zone_name()}' "
-        f"(from {'arg' if xyz is not None else 'quest_position'}); "
+        f"(from {'arg' if xyz is not None else 'quest_position'}"
+        f"{'' if hops is None else f', quest goal {hops} zone(s) away'}); "
         f"start {starting_xyz} ({calc_Distance(starting_xyz, target_xyz):.0f}u away)"
     )
     if calc_Distance(starting_xyz, target_xyz) <= 5.0:
@@ -693,7 +772,9 @@ async def collision_tp(client: Client, xyz: XYZ = None, leader_client: Client = 
                 player_radius=player_radius, strict=strict,
             )
 
-        safe_xyz, reason = await asyncio.to_thread(_solve)
+        safe_xyz, reason = await asyncio.to_thread(_solve, door)
+        if safe_xyz is None and door:
+            safe_xyz, reason = await asyncio.to_thread(_solve)
     except Exception as e:
         logger.debug(f"[collision_tp] {client.title}: collision solve errored ({e!r}); using navmap TP")
         safe_xyz = None

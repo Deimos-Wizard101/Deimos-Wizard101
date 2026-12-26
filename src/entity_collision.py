@@ -11,8 +11,10 @@ from loguru import logger
 from shapely.affinity import affine_transform, rotate, scale, translate
 from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.ops import unary_union
-from wizwalker.memory.type_dump import generate_type_dump, type_dump_path
+from wizwalker.memory.type_dump import client_version as _client_version, generate_type_dump, type_dump_path
 from wizwalker.utils import get_wiz_install
+
+from src.typedump import cached_type_lists
 
 # katsuba + kinif + wiztype are best-effort: if any is missing we degrade to
 # bounding-box entity collision rather than breaking collision TP entirely.
@@ -273,63 +275,6 @@ def _footprint_cache_path(revision: str) -> Path:
     return base / "footprint_cache" / (revision.replace(".", "_") + ".json")
 
 
-def _client_version(revision: str) -> str:
-    """The client-version component of a revision string, e.g.
-    ``r803238.Wizard_1_610`` -> ``Wizard_1_610``.
-
-    The property/type tree is compiled into the client executable and only changes on a
-    client-version bump — every ``r80xxxx.Wizard_1_610`` *build* (a content patch) shares one
-    tree. So this, not the build number, is the correct key for the type-list cache: it lets one
-    dump serve every build of a version instead of forcing a fresh (and, when wiztype's signature
-    is stale for the new build, hanging) re-pull on each content patch. Falls back to the whole
-    string if there's no ``build.version`` split."""
-    return revision.split(".", 1)[1] if "." in revision else revision
-
-
-def _typelist_cache_path(key: str) -> Path:
-    """Writable katsuba TypeList location, keyed by ``key`` (the client version, e.g.
-    ``Wizard_1_610`` — see ``_client_version``).
-
-    Shared with wizwalker's offset resolver: one generated dump serves both katsuba's
-    TypeList here and member-name offset lookups there.
-    """
-    return type_dump_path(key)
-
-
-def _legacy_typelist_dir() -> Path:
-    """Pre-move cache location. Still read so an existing install doesn't re-pull."""
-    appdata = os.environ.get("APPDATA", "")
-    base = Path(appdata) / "Deimos" if appdata else Path(os.getcwd())
-    return base / "types"
-
-
-def _typelist_is_loadable(path: Path) -> bool:
-    """Cheap validity probe: the cached dump exists, is non-empty, and katsuba can
-    open it. Catches a corrupt/half-written cache so we re-dump instead of choking."""
-    try:
-        return path.exists() and path.stat().st_size > 0 and bool(TypeList.open(str(path)))
-    except Exception:
-        return False
-
-
-def _dump_type_list(revision: str, path: Path) -> None:
-    """Pull a fresh type dump from the running client and write it to ``path`` (atomic).
-
-    Requires a live WizardGraphicalClient. Raises with an actionable message when
-    wiztype can't read the client's type tree — that means the client was patched
-    and wiztype's memory signature is stale, which a re-dump cannot fix.
-    """
-    logger.info(
-        f"[entity_collision] pulling a fresh type dump for revision {revision} "
-        f"from the running client via wiztype (one-time, ~10-30s)"
-    )
-    generate_type_dump(path)
-    logger.info(
-        f"[entity_collision] type list cached at {path} "
-        f"({path.stat().st_size // (1024 * 1024)} MB)"
-    )
-
-
 def _extract_nif_asset(template) -> str | None:
     """Find the first `.nif` m_assetName in a deserialized template's behaviors."""
     try:
@@ -476,17 +421,7 @@ class _Resolver:
         build of a version shares one type tree, so any is a valid source. With ``version=None``,
         every cached dump regardless of version (the cross-version resilience fallback). Corrupt or
         half-written files are dropped by the cheap loadable probe."""
-        files = []
-        for d in (type_dump_path(version or "_").parent, _legacy_typelist_dir()):
-            try:
-                files += [p for p in d.glob("*.json")
-                          if (version is None
-                              or p.stem == version or p.stem.endswith("_" + version))
-                          and _typelist_is_loadable(p)]
-            except Exception:
-                continue
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return files
+        return cached_type_lists(version)
 
     def _try_type_list(self, path: Path) -> bool:
         """Build the serializers from ``path`` and confirm they match the client. False on error."""
@@ -528,9 +463,9 @@ class _Resolver:
                 )
                 return
         # 2) fresh self-serve pull from the running client.
-        fresh = _typelist_cache_path(version)
+        fresh = type_dump_path(version)
         try:
-            _dump_type_list(revision, fresh)
+            generate_type_dump(fresh)
         except Exception as e:
             logger.warning(f"[entity_collision] live type-list dump failed ({e})")
         else:

@@ -100,9 +100,30 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+    # Mac apps only accept updates signed with the key they shipped with, so one
+    # released without it could never be updated.
+    - name: Require the Mac update key
+      if: steps.check_release.outputs.should_release == 'true'
+      env:
+        SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      run: |
+        [ -n "$SPARKLE_PRIVATE_KEY" ] || { echo "ERROR: the SPARKLE_PRIVATE_KEY secret is not set"; exit 1; }
+
+  appimage:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    uses: ./.github/workflows/appimage.yml
+
+  macos:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    uses: ./.github/workflows/macos.yml
+    secrets:
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+
   release:
     name: Build and publish release
-    needs: check
+    needs: [check, appimage, macos]
     if: needs.check.outputs.should_release == 'true'
     runs-on: windows-latest
 
@@ -250,8 +271,24 @@ jobs:
       shell: bash
       run: uv run --no-sync python scripts/check_subtrees.py
 
+    - name: Download the Linux and macOS builds
+      uses: actions/download-artifact@v4
+      with:
+        path: other-platforms
+        merge-multiple: true
+
+    - name: Verify every platform is there
+      shell: bash
+      run: |
+        ls -la other-platforms
+        version="${{ needs.check.outputs.version_number }}"
+        for f in "Deimos-$version-x86_64.AppImage" "Deimos-$version-x86_64.AppImage.sha256" \
+                 "Deimos-$version-macos-arm64.zip" appcast.xml; do
+          [ -s "other-platforms/$f" ] || { echo "ERROR: missing $f"; exit 1; }
+        done
+
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ needs.check.outputs.version_tag }}
         name: Deimos ${{ needs.check.outputs.version_tag }}
@@ -261,6 +298,7 @@ jobs:
           Deimos-${{ needs.check.outputs.version_tag }}.zip
           dist/Deimos.exe
           dist/Deimos.exe.sha256
+          other-platforms/*
         draft: false
         prerelease: ${{ contains(needs.check.outputs.version_number, 'alpha') || contains(needs.check.outputs.version_number, 'beta') || contains(needs.check.outputs.version_number, 'rc') }}
       env:

@@ -1,0 +1,75 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      SPARKLE_PRIVATE_KEY:
+        required: false
+  pull_request:
+    branches:
+      - dev-main
+  push:
+    branches:
+      - dev-main
+
+jobs:
+  macos:
+    runs-on: macos-15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Set up Python
+      run: uv python install
+
+    - name: Install dependencies
+      run: uv sync --group dev
+
+    # zhol is not a declared dependency: it is a pyo3 extension built from its
+    # own repo. cargo produces libzhol.dylib; the Python import needs zhol.so.
+    - name: Build zhol
+      run: |
+        git clone --depth 1 https://github.com/Slackaduts/zhol zhol-src
+        cargo build --release --lib --features python --manifest-path zhol-src/Cargo.toml
+        site="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+        cp zhol-src/target/release/libzhol.dylib "$site/zhol.so"
+
+    - name: Build wizpatch
+      run: cargo build --release --manifest-path libs/wizpatch/Cargo.toml
+
+    # Only a release has the real key. Any other build gets a throwaway one, so
+    # it runs but does not accept updates.
+    - name: Build and package Deimos.app
+      env:
+        SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      run: |
+        [ -n "$SPARKLE_PRIVATE_KEY" ] || export SPARKLE_PRIVATE_KEY="$(openssl rand -base64 32)"
+        version="$(sed -n 's/^tool_version: str = "\([^"]*\)".*/\1/p' Deimos.py)"
+        key="$(uv run --no-sync python scripts/macos/package_release.py --public-key)"
+        uv run --no-sync python scripts/macos/build_app.py --public-key "$key"
+        uv run --no-sync python scripts/macos/package_release.py \
+          --app scripts/macos/target/dist/Deimos.app --version "$version" --output package
+
+    - name: Verify the packaged app
+      run: |
+        ditto -x -k package/Deimos-*-macos-arm64.zip unpacked
+        test -x "$(find unpacked/Deimos.app -name wizpatch -type f | head -1)"
+        codesign --verify --deep --strict unpacked/Deimos.app
+        # A missing module only shows at startup. Without a game Deimos waits for
+        # one, so still running is the good outcome.
+        unpacked/Deimos.app/Contents/MacOS/Deimos & pid=$!
+        sleep 40
+        kill -0 "$pid" || { wait "$pid"; echo "Deimos exited with $?"; exit 1; }
+        kill -9 "$pid"
+        codesign --verify --deep --strict unpacked/Deimos.app
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: Deimos-macOS
+        path: package/

@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize
 
 from src import game_mode
-from src.game_install import find_game_install, configure_game_install
+from src.game_install import find_game_install, configure_game_install, configure_pirate_game
 from piratepacer.install import find_pirate_install, configure_pirate_install
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import (
@@ -452,7 +452,7 @@ def build_launcher_tab(ctx):
 
     _saved_pirate_path = ctx.settings.get_setting('pirate_game_path') if ctx.settings else None
     _pirate_install = find_pirate_install(_saved_pirate_path)
-    _resolved_pirate_path = str(configure_pirate_install(_pirate_install)) if _pirate_install else ""
+    _resolved_pirate_path = str(configure_pirate_game(_pirate_install)) if _pirate_install else ""
     pirate_path_input = QLineEdit(_resolved_pirate_path)
     pirate_path_input.setReadOnly(True)
     pirate_path_input.setVisible(False)
@@ -465,7 +465,7 @@ def build_launcher_tab(ctx):
         dlg_layout = QVBoxLayout(dlg)
         if ctx.game == game_mode.PIRATE:
             label, setting, stored = tl('pirate_game_path'), 'pirate_game_path', pirate_path_input
-            configure = configure_pirate_install
+            configure = configure_pirate_game
         else:
             label, setting, stored = tl('game_path'), 'game_path', game_path_input
             configure = configure_game_install

@@ -12,6 +12,11 @@ info = json.loads(Path(os.environ['DEIMOS_BUNDLE_INFO']).read_text())
 hidden = ['Deimos', 'zhol', 'kinif', 'wizlaunch', 'objc', 'Foundation', 'AppKit', 'Quartz', 'ApplicationServices']
 data = [(str(root / 'locale'), 'locale'), (str(root / 'Deimos-logo.png'), '.')]
 binaries = []
+wizpatch = root / 'libs/wizpatch/target/release/wizpatch'
+if wizpatch.exists():
+    binaries.append((str(wizpatch), '.'))
+else:
+    print(f'WARNING: {wizpatch} not found; file patching unavailable in this build.')
 # Importing wizwalker during discovery initializes its platform runtime inside
 # PyInstaller's isolated child. Walk its installed namespace (including the
 # separate wizsprinter distribution) without executing those imports.
