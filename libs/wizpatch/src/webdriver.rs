@@ -83,10 +83,8 @@ pub fn build_agent() -> ureq::Agent {
         .timeout_read(Duration::from_secs(120))
         .max_idle_connections(256)
         .max_idle_connections_per_host(256)
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:91.0) \
-             Gecko/20100101 Firefox/91.0",
-        )
+        // The patch servers answer 403 to client names they do not recognise.
+        .user_agent("Kingsisle Patcher")
         .build()
 }
 
