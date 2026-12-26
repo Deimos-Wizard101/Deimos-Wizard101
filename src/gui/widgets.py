@@ -145,7 +145,8 @@ class GameSwitch(QWidget):
             button.setFixedHeight(22)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.clicked.connect(lambda _, g=game: self.selected.emit(g))
+            # toggled, not clicked: an accessibility press only toggles the button.
+            button.toggled.connect(lambda on, g=game: on and self.selected.emit(g))
             group.addButton(button)
             layout.addWidget(button)
             self.buttons[game] = button

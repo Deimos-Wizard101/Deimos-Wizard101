@@ -32,7 +32,7 @@ def main():
         ready.unlink(missing_ok=True)
         subprocess.run([
             str(python), "-m", "pip", "install",
-            *(str(root / "libs" / lib) for lib in ("wizwalker", "wizsprinter", "wizlaunch", "kinif")),
+            *(str(root / "libs" / lib) for lib in ("wizwalker", "wizsprinter", "piratepacer", "wizlaunch", "kinif")),
             str(root),
         ], env=env, check=True)
 

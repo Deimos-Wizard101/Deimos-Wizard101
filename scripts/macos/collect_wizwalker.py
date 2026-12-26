@@ -10,7 +10,7 @@ def collect_wizwalker(search_paths):
         package = Path(entry) / 'wizwalker'
         if not package.is_dir():
             continue
-        for source in sorted(package.rglob('*')):
+        for source in sorted(package.rglob('*', recurse_symlinks=True)):
             relative = source.relative_to(package)
             if not source.is_file() or '__pycache__' in relative.parts:
                 continue

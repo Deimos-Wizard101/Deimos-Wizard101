@@ -52,6 +52,10 @@ def find_pirate_install(saved_path=None):
         candidates.append(lib / "common" / "Pirate101")
     if sys.platform == "win32":
         candidates.append(r"C:\ProgramData\KingsIsle Entertainment\Pirate101")
+    elif sys.platform == "darwin":
+        # The official app keeps its game files in a bottle outside the bundle.
+        bottles = Path.home() / "Library/Application Support/Pirate101/Bottles"
+        candidates += sorted(bottles.glob("*/drive_c/ProgramData/KingsIsle Entertainment/Pirate101"))
     for candidate in candidates:
         if not candidate:
             continue
