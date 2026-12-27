@@ -365,8 +365,6 @@ fn mac_game_argv(argv: &[String]) -> bool {
         executable = next;
         loader = true;
     }
-    // Pirate101 is 32-bit, so the 64-bit loader starts it as another process
-    // instead of becoming the game itself.
     exe_game(executable).is_some_and(|g| !loader || *g != game::PIRATE101)
 }
 
