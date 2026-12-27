@@ -45,23 +45,20 @@ entitlement + the get-task-allow'd Wine loader. The **window/input/hotkey**
 features need macOS TCC permissions granted to **this launcher binary** (it is the
 process the kernel checks), in System Settings > Privacy & Security:
 
-- **Input Monitoring** — required for GLOBAL HOTKEYS (the `CGEventTap` keyboard
-  listener). Gotcha: `CGEventTapCreate` *succeeds without this permission* but then
-  silently receives zero events, so a "tap failed" check can't detect it — Deimos
-  preflights `CGPreflightListenEventAccess()` and warns instead. Keyboard listening
-  is gated by Input Monitoring, **not** Accessibility.
+- **Global hotkeys** need no permission: they are registered with macOS
+  (`RegisterEventHotKey`). F-keys need `fn` held unless "Use F1, F2, etc. keys as
+  standard function keys" is on in System Settings > Keyboard.
 - **Accessibility** — required for INPUT SENDING (`CGEventPost` of synthetic
   key/mouse events) and bringing the game to the foreground. Deimos preflights
   `CGPreflightPostEventAccess()`.
 - The **overlay** (entity highlight) needs no permission.
 
-On first run Deimos calls `CGRequestListenEventAccess()` / `CGRequestPostEventAccess()`
-so the launcher appears in those lists and macOS prompts; toggle both on, then
-relaunch.
+Deimos calls `CGRequestPostEventAccess()` when it first sends input, so the launcher
+appears in that list and macOS prompts; toggle it on, then relaunch.
 
 > **Re-grant after every rebuild.** The launcher is ad-hoc signed, so each rebuild
 > changes its code identity (cdhash) and macOS silently drops the TCC grants. After
-> `build.sh` you must re-enable Input Monitoring + Accessibility for it. A stable
+> `build.sh` you must re-enable Accessibility for it. A stable
 > identity (sign with a fixed self-signed certificate, or ship as a `.app` with a
 > `CFBundleIdentifier` so TCC keys on the bundle id) would make the grants persist —
 > a future improvement.
