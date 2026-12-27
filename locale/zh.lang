@@ -341,3 +341,15 @@ orientation_pry=朝向（PRY）：
 # 状态弹窗
 combat_stats=战斗统计
 pirate_game_path=Pirate101 路径
+game_access=游戏访问权限
+game_access_prompt=macOS 阻止 Deimos 访问 {0}，因此无法登录或挂钩。\n\nDeimos 可以重新签名游戏应用内的 Wine 文件来解决此问题。之后，您运行的其他程序也可能读取或修改游戏内存。原始文件会保留，您可以在启动器设置中撤销。
+game_access_allow=允许并启动
+game_access_undo=撤销游戏访问权限
+game_access_denied=macOS 不允许 Deimos 修改游戏应用。请在“系统设置 > 隐私与安全性 > App 管理”中允许 Deimos，然后重试。
+game_access_failed=无法修改游戏应用：{0}
+input_access=按键权限
+input_access_prompt=macOS 不允许 Deimos 在游戏中按键，因此自动任务等功能会卡住。每次更新 Deimos 后都需要重新授权。\n\nDeimos 将移除旧的权限，然后 macOS 会再次询问。请选择“打开系统设置”并启用 Deimos。
+input_access_renew=重新请求
+input_access_ready=Deimos 现在可以按键了。
+input_access_restart=已获得权限。请重新启动 Deimos 以生效。
+input_access_failed=无法更新权限：{0}

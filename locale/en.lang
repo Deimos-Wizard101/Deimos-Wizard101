@@ -325,3 +325,15 @@ orientation_pry=Orientation (PRY):
 # Stats popup
 combat_stats=Combat Stats
 pirate_game_path=Pirate101 Path
+game_access=Game Access
+game_access_prompt=macOS is blocking Deimos from {0}, so it cannot log in or hook.\n\nDeimos can fix this by re-signing the Wine files inside the game app. Other programs you run could then also read or change the game's memory. The original files are kept, and you can undo this in the Launcher settings.
+game_access_allow=Allow and Launch
+game_access_undo=Undo Game Access
+game_access_denied=macOS did not let Deimos change the game app. Allow Deimos in System Settings > Privacy & Security > App Management, then try again.
+game_access_failed=Could not change the game app: {0}
+input_access=Key Presses
+input_access_prompt=macOS is not letting Deimos press keys in the games, so questing and other automation will get stuck. It asks for this permission again after every Deimos update.\n\nDeimos will remove its old permission and macOS will ask you again. Choose "Open System Settings" there and switch Deimos on.
+input_access_renew=Ask Again
+input_access_ready=Deimos can press keys now.
+input_access_restart=Permission granted. Restart Deimos to use it.
+input_access_failed=Could not renew the permission: {0}

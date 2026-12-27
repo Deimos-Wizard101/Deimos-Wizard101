@@ -38,6 +38,7 @@ def client(stage, zone=0x1000):
     pc.hooks = {"player": object()}
     pc.stage, pc.zone_address, pc.sailing = stage, zone, False
     pc._combat_state = lambda: pc.stage and SimpleNamespace(current_stage=lambda: pc.stage) or None
+    pc._live_movement_behavior = lambda: 0x2000
     pc._player_object = lambda: SimpleNamespace(
         zone=lambda: SimpleNamespace(address=pc.zone_address), on_boat=lambda: pc.sailing)
     return pc

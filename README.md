@@ -19,8 +19,8 @@ automatically.
 
 Wizard101 bundles in `/Applications` or `~/Applications` and their bottles in
 Application Support are detected automatically. A custom location can be selected
-in the Launcher settings. Grant Deimos Input Monitoring and Accessibility when
-macOS requests them for hotkeys and mouse input.
+in the Launcher settings. Grant Deimos Accessibility when
+macOS requests it for key and mouse input.
 
 ## Hotkeys
 - Look in ```Deimos-config.ini``` to see what hotkeys are mapped.

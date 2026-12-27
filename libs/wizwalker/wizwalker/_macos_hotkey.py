@@ -1,18 +1,20 @@
-"""macOS global-hotkey listener backed by a Quartz ``CGEventTap``.
+"""macOS global-hotkey listener, API-compatible with the Win32 and Linux ones.
 
-API-compatible with the Win32 ``HotkeyListener`` and the Linux evdev listener.
-Needs the host process to be granted **Accessibility** (or Input Monitoring)
-permission in System Settings > Privacy & Security; without it the OS refuses to
-create the tap and we fall back to a warning (GUI buttons still work). Requires
-``pyobjc-framework-Quartz`` (``pip install pyobjc-framework-Quartz``).
+In an app whose main thread runs a Cocoa event loop, hotkeys are registered with
+the system (``RegisterEventHotKey``). That needs no permission. As on Windows, a
+registered key goes to the hotkey and not to the app in front.
 
-The event tap runs its own CFRunLoop on a dedicated daemon thread (CFRunLoopRun
-blocks); the tap callback maps the macOS key code to a Win32 VK + the modifier
-flags and dispatches the registered coroutine onto the asyncio loop captured at
-``start`` via ``call_soon_threadsafe`` — exactly the (vk, modifiers) -> callback
-semantics the other backends use.
+When asyncio itself runs on the main thread there is no such event loop, so a
+``CGEventTap`` on a thread of its own watches the keyboard instead. That needs
+Input Monitoring (System Settings > Privacy & Security), without which it only
+warns. Requires ``pyobjc-framework-Quartz``.
+
+Both dispatch the registered coroutine onto the asyncio loop captured at
+``start``, with the (vk, modifiers) -> callback semantics of the other backends.
 """
 import asyncio
+import ctypes
+import itertools
 import threading
 from contextlib import suppress
 from typing import Callable
@@ -99,11 +101,137 @@ def _build_mac_to_vk():
     return mac_to_vk
 
 
+def _four_cc(text: str) -> int:
+    return int.from_bytes(text.encode("ascii"), "big")
+
+
+class _EventHotKeyID(ctypes.Structure):
+    _fields_ = [("signature", ctypes.c_uint32), ("id", ctypes.c_uint32)]
+
+
+class _EventTypeSpec(ctypes.Structure):
+    _fields_ = [("event_class", ctypes.c_uint32), ("event_kind", ctypes.c_uint32)]
+
+
+_EventHandler = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+)
+
+
+class _SystemHotkeys:
+    """Hotkeys registered with macOS. Every call into Carbon is made on the main
+    thread, where the app's event loop delivers the key presses."""
+
+    _SIGNATURE = _four_cc("wzwk")
+    _NOT_HANDLED = -9874
+    _COMMAND, _SHIFT, _OPTION, _CONTROL = 0x100, 0x200, 0x800, 0x1000
+    _ids = itertools.count(1)
+
+    def __init__(self, on_press: Callable):
+        self._on_press = on_press
+        self._pressed = {}  # hotkey id -> (vk, modifiers)
+        self._refs = {}  # (vk, modifiers) -> [EventHotKeyRef]
+        self._carbon = None
+        self._handler = None
+
+    @staticmethod
+    def _on_main_thread(function: Callable, *args):
+        from Foundation import NSOperationQueue
+
+        def run():
+            try:
+                function(*args)
+            except Exception as e:
+                logger.warning(f"Global hotkeys: {e}")
+
+        NSOperationQueue.mainQueue().addOperationWithBlock_(run)
+
+    def add(self, vk: int, modifiers: int):
+        self._on_main_thread(self._register, vk, modifiers)
+
+    def remove(self, vk: int, modifiers: int):
+        self._on_main_thread(self._unregister, vk, modifiers)
+
+    def clear(self):
+        self._on_main_thread(self._unregister_all)
+
+    def _load(self):
+        carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        carbon.GetApplicationEventTarget.restype = pointer
+        carbon.InstallEventHandler.argtypes = [
+            pointer, _EventHandler, ctypes.c_ulong, pointer, pointer, pointer,
+        ]
+        carbon.RegisterEventHotKey.argtypes = [
+            u32, u32, _EventHotKeyID, pointer, u32, pointer,
+        ]
+        carbon.UnregisterEventHotKey.argtypes = [pointer]
+        carbon.GetEventParameter.argtypes = [
+            pointer, u32, u32, pointer, ctypes.c_ulong, pointer, pointer,
+        ]
+        handler = _EventHandler(self._handle)
+        pressed = _EventTypeSpec(_four_cc("keyb"), 5)  # kEventHotKeyPressed
+        error = carbon.InstallEventHandler(
+            carbon.GetApplicationEventTarget(), handler, 1, ctypes.byref(pressed), None, None
+        )
+        if error:
+            raise RuntimeError(f"macOS refused the hotkey handler (error {error})")
+        self._carbon, self._handler = carbon, handler
+
+    def _handle(self, _call, event, _data):
+        found = _EventHotKeyID()
+        error = self._carbon.GetEventParameter(
+            event, _four_cc("----"), _four_cc("hkid"), None,
+            ctypes.sizeof(found), None, ctypes.byref(found),
+        )
+        hotkey = self._pressed.get(found.id)
+        if error or found.signature != self._SIGNATURE or hotkey is None:
+            return self._NOT_HANDLED
+        self._on_press(hotkey)
+        return 0
+
+    def _register(self, vk: int, modifiers: int):
+        if self._carbon is None:
+            self._load()
+        flags = 0
+        if modifiers & int(ModifierKeys.SHIFT):
+            flags |= self._SHIFT
+        if modifiers & int(ModifierKeys.ALT):
+            flags |= self._OPTION
+        # Qt reports Command as Ctrl, so a "CTRL" binding means either key.
+        either = [0]
+        if modifiers & int(ModifierKeys.CTRL):
+            either = [self._CONTROL, self._COMMAND]
+        for control in either:
+            number, ref = next(self._ids), ctypes.c_void_p()
+            error = self._carbon.RegisterEventHotKey(
+                _VK_TO_MAC[vk], flags | control, _EventHotKeyID(self._SIGNATURE, number),
+                self._carbon.GetApplicationEventTarget(), 0, ctypes.byref(ref),
+            )
+            if error:
+                logger.warning(
+                    f"macOS refused the hotkey {Keycode(vk).name} (error {error}); "
+                    "another app may be using it"
+                )
+                continue
+            self._pressed[number] = (vk, modifiers)
+            self._refs.setdefault((vk, modifiers), []).append((number, ref))
+
+    def _unregister(self, vk: int, modifiers: int):
+        for number, ref in self._refs.pop((vk, modifiers), []):
+            self._carbon.UnregisterEventHotKey(ref)
+            del self._pressed[number]
+
+    def _unregister_all(self):
+        for hotkey in list(self._refs):
+            self._unregister(*hotkey)
+
+
 class _MacHotkeyListener:
-    """CGEventTap-backed hotkey listener matching the Win32/Linux surface."""
+    """Hotkey listener matching the Win32/Linux surface."""
 
     def __init__(self, *, sleep_time: float = 0.1):
-        self.sleep_time = sleep_time  # accepted for parity; the tap is event-driven
+        self.sleep_time = sleep_time  # accepted for parity; both kinds are event-driven
 
         self._callbacks = {}  # (vk, modifiers_without_norepeat) -> callback
         self._hotkeys = {}    # (vk, modifiers) -> True (registration registry)
@@ -112,6 +240,7 @@ class _MacHotkeyListener:
         self._running = False
         self._loop = None
         self._thread = None
+        self._system = None
         self._tap = None
         self._runloop = None
         self._warned_perm = False
@@ -130,6 +259,11 @@ class _MacHotkeyListener:
         except RuntimeError:
             self._loop = asyncio.get_event_loop()
         self._running = True
+        if threading.current_thread() is not threading.main_thread():
+            self._system = _SystemHotkeys(self._pressed)
+            for hotkey in self._callbacks:
+                self._system.add(*hotkey)
+            return
         self._thread = threading.Thread(target=self._run_tap, name="mac-hotkeys", daemon=True)
         self._thread.start()
 
@@ -243,6 +377,11 @@ class _MacHotkeyListener:
         Quartz.CGEventTapEnable(tap, True)
         Quartz.CFRunLoopRun()  # blocks on this thread until CFRunLoopStop
 
+    def _pressed(self, hotkey):
+        cb = self._callbacks.get(hotkey)
+        if cb is not None:
+            self._loop.call_soon_threadsafe(self._dispatch, cb)
+
     def _dispatch(self, cb):
         # runs on the asyncio loop thread
         task = asyncio.ensure_future(cb())
@@ -253,6 +392,9 @@ class _MacHotkeyListener:
 
     async def stop(self):
         self._running = False
+        if self._system is not None:
+            self._system.clear()
+            self._system = None
         if self._tap is not None:
             with suppress(Exception):
                 import Quartz
@@ -269,7 +411,7 @@ class _MacHotkeyListener:
             t.cancel()
         self._callback_tasks = []
 
-    # ---- registration (software-side; no OS call) ----
+    # ---- registration ----
     async def add_hotkey(
         self, key: Keycode, callback: Callable, *, modifiers: ModifierKeys = 0
     ):
@@ -283,6 +425,8 @@ class _MacHotkeyListener:
             raise ValueError(f"{key} with modifers {modifiers} already registered")
         self._callbacks[ckey] = callback
         self._hotkeys[(key.value, int(modifiers))] = True
+        if self._system is not None:
+            self._system.add(*ckey)
 
     async def remove_hotkey(self, key: Keycode, *, modifiers: ModifierKeys = 0):
         if self._hotkeys.get((key.value, int(modifiers))) is None:
@@ -290,11 +434,16 @@ class _MacHotkeyListener:
                 f"No hotkey registered for key {key} with modifiers {modifiers}"
             )
         del self._hotkeys[(key.value, int(modifiers))]
-        self._callbacks.pop((key.value, int(modifiers) & ~int(ModifierKeys.NOREPEAT)), None)
+        ckey = (key.value, int(modifiers) & ~int(ModifierKeys.NOREPEAT))
+        self._callbacks.pop(ckey, None)
+        if self._system is not None:
+            self._system.remove(*ckey)
 
     async def clear(self):
         self._callbacks = {}
         self._hotkeys = {}
+        if self._system is not None:
+            self._system.clear()
 
     @staticmethod
     async def set_global_message_loop_delay(delay: float):

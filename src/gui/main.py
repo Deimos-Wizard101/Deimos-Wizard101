@@ -31,7 +31,7 @@ from src.gui.helpers import (
 )
 from src.gui.actions import ActionRegistry
 from src.gui.theme import compute_styles
-from src.gui.popups import show_ui_tree_popup, show_entity_list_popup, show_update_dialog
+from src.gui.popups import show_ui_tree_popup, show_entity_list_popup, show_update_dialog, offer_input_access
 
 from src.gui.tab_launcher import build_launcher_tab
 from src.gui.tab_hotkeys import build_hotkeys_tab
@@ -906,6 +906,7 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     # Only now, so the width fits the tabs of either game and stays put when switching.
     game_switch.select(ctx.game)
     _apply_game()
+    QTimer.singleShot(0, lambda: offer_input_access(window, tl))
     app.exec()
 
     # After app exits, signal backend

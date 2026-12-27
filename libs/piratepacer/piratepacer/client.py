@@ -240,6 +240,16 @@ class PirateClient:
     def _movement_behavior(self) -> int:
         return self._hook_value("player")
 
+    def _live_movement_behavior(self) -> int:
+        """For writing: raises while the game has no player, as when changing zones."""
+        hook = self.hooks.get("player")
+        if hook is None:
+            raise PirateMemoryError("Pirate101 hook 'player' is not active")
+        mb = hook.live_value(self.memory)
+        if not mb:
+            raise PirateMemoryError("player not in world")
+        return mb
+
     def _player(self) -> int:
         mb = self._movement_behavior()
         if not mb:
@@ -285,6 +295,11 @@ class PirateClient:
             raise PirateMemoryError("player not in world")
         return player
 
+    def _live_player(self):
+        """The player, for writing to it or having the game act on it."""
+        self._live_movement_behavior()
+        return self._require_player()
+
     async def body_position(self) -> XYZ:
         return await self._run(lambda: self._require_owner().location())
 
@@ -292,13 +307,16 @@ class PirateClient:
         return Orient(*await self._run(lambda: self._require_owner().orientation()))
 
     async def write_yaw(self, yaw: float):
-        await self._run(lambda: self._require_owner().write_yaw(yaw))
+        def _write():
+            self._live_movement_behavior()
+            self._require_owner().write_yaw(yaw)
+        await self._run(_write)
 
     async def scale(self) -> float:
         return await self._run(lambda: self._require_player().scale())
 
     async def write_scale(self, scale: float):
-        await self._run(lambda: self._require_player().write_scale(scale))
+        await self._run(lambda: self._live_player().write_scale(scale))
 
     async def user_id(self) -> int:
         """The logged-in account's ID, 0 before login."""
@@ -465,7 +483,7 @@ class PirateClient:
     async def end_rest(self, companion):
         """Take a companion off bed rest, wounded as it may be."""
         await self._on_game_thread(
-            lambda site, site_len: self.crew_state.end_rest(self._require_player(), companion, site, site_len))
+            lambda site, site_len: self.crew_state.end_rest(self._live_player(), companion, site, site_len))
 
     async def backpack(self):
         """How many items the player carries and may carry."""
@@ -487,7 +505,7 @@ class PirateClient:
             raise PirateMemoryError("the order cannot be changed during a fight")
 
         def _write(site, site_len):
-            write(self._require_player(), wanted, site, site_len)
+            write(self._live_player(), wanted, site, site_len)
 
         def _is_done():
             names = [(entry.template_id, entry.name) for entry in read(self._require_player())[:len(wanted)]]
@@ -533,15 +551,13 @@ class PirateClient:
 
     async def write_speed_multiplier(self, value: float):
         def _write():
-            mb = self._movement_behavior()
-            if not mb:
-                raise PirateMemoryError("player not in world")
-            self.memory.write_f32(mb + MB_SPEED, float(value))
+            self.memory.write_f32(self._live_movement_behavior() + MB_SPEED, float(value))
         await self._run(_write)
 
     def _set_pace_sync(self, speed: float):
         if "player" not in self.hooks:
             return
+        self._live_movement_behavior()
         player = self._player_object()
         zone = player.zone() if player is not None else None
         if zone is not None:
@@ -598,13 +614,12 @@ class PirateClient:
             await self._on_game_thread(_press)
 
     def _teleport_sync(self, xyz, nudge=True):
-        mb = self._movement_behavior()
-        owner = self._require_owner()
-        owner.write_location(xyz)
-        if nudge and mb:
+        self._live_movement_behavior()
+        self._require_owner().write_location(xyz)
+        if nudge:
             # Pulse the movement-input bits so the client sends the new position.
             for flag in (64, 32, 0):
-                self.memory.write_u32(mb + MB_INPUT, flag)
+                self.memory.write_u32(self._live_movement_behavior() + MB_INPUT, flag)
                 time.sleep(0.03)
 
     async def teleport(self, xyz: XYZ, nudge: bool = True, on_deck: bool = False):
@@ -648,12 +663,13 @@ class PirateClient:
         return await self._run(self.quests.interaction_owners)
 
     async def is_shop_prompt(self, target) -> bool:
-        """Whether the interact key would only open a shop, by somebody who is not at ``target``."""
+        """Whether the interact key would only open a shop or a trainer's list, by somebody
+        who is not at ``target``."""
         owners = await self.prompt_owners()
         near = [e for e in await self.entities() if e.gid in owners]
 
         def _sells(entity):
-            return any("VendorBehavior" in name for behavior in entity._source.behaviors()
+            return any("VendorBehavior" in name or "TrainPlayerBehavior" in name for behavior in entity._source.behaviors()
                        for name in self.classes.of(behavior.address))
         return bool(near) and all([e.position.distance(target) > SHOP_ASIDE and await self._run(lambda: _sells(e))
                                    for e in near])
@@ -791,7 +807,7 @@ class PirateClient:
     async def leave_wheel(self):
         """Stop the ship and step away from its wheel."""
         await self.stop_ship()
-        await self._on_game_thread(lambda *site: self.deck.leave_wheel(self._require_player(), *site))
+        await self._on_game_thread(lambda *site: self.deck.leave_wheel(self._live_player(), *site))
 
     async def wheel_position(self):
         """Where the wheel of the ship the player is on is, or None."""

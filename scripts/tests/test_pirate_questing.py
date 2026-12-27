@@ -256,6 +256,19 @@ class QuesterTests(unittest.TestCase):
         presses = [("interact",)] * pirate_questing.PRESSES
         self.assertEqual(client.log[:7], [("teleport", THERE.x), *presses, ("teleport", HERE.x), ("teleport", THERE.x)])
 
+    def test_steps_away_from_somebody_else_in_reach(self):
+        client = FakeClient()
+        client.position, client.reachable = THERE, True
+        person = mock.Mock(gid=1, position=THERE)
+        other = mock.Mock(gid=2, position=XYZ(THERE.x - 300, THERE.y, THERE.z))
+        client.things = [person, other]
+
+        async def prompt_owners():
+            return {e.gid for e in client.things if e.position.distance(client.position) < 330}
+        client.prompt_owners = prompt_owners
+        self.play(client, 5)
+        self.assertEqual(client.log[:2], [("teleport", THERE.x + pirate_questing.APART), ("interact",)])
+
     def test_leaves_a_dungeon_only_for_a_goal_elsewhere(self):
         for zone, left in (("B", True), ("A", False), ("", False)):
             client = FakeClient()
