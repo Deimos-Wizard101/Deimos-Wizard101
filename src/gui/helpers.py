@@ -190,7 +190,7 @@ def teleport_callback(send_queue, event_key):
 
 # --- Recent imports system ---
 
-_recent_imports = {'flythrough': [], 'bot': [], 'combat': []}
+_recent_imports = {'flythrough': [], 'bot': [], 'combat': [], 'pirate_combat': []}
 _max_recent = 10
 _settings_ref = None  # set by init_recent_imports
 

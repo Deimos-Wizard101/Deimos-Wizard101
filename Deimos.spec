@@ -41,6 +41,7 @@ hiddenimports = (
     + collect_submodules('wizsprinter')
     + collect_submodules('lark')
     + ['wizlaunch']
+    + collect_submodules('piratepacer')
 )
 
 datas = [
@@ -50,6 +51,8 @@ datas = [
     # The katsuba TypeList is no longer shipped: it's generated on demand by wiztype
     # from the running client and cached per-revision under %APPDATA%/Deimos/types/.
 ]
+# piratepacer ships its fallback type dump as package data.
+datas += collect_data_files('piratepacer')
 datas += collect_data_files('wizwalker.extensions.wizsprinter')
 datas += collect_data_files('wizwalker.extensions.wizsprinter.combat_backends')
 # Also collect .py sources as data. The data files above force
@@ -83,6 +86,15 @@ if os.path.exists(_wizpatch_exe):
     datas += [(_wizpatch_exe, '.')]
 else:
     print(f"WARNING: {_wizpatch_exe} not found; game-file patching will be unavailable in this build.")
+
+# zhol, the memory backend for Pirate101, is built from its own repo (see the
+# workflows) into native/. Without it Pirate101 clients cannot be hooked.
+binaries = []
+_zhol = os.path.join('native', 'zhol.pyd')
+if os.path.exists(_zhol):
+    binaries += [(_zhol, '.')]
+else:
+    print(f"WARNING: {_zhol} not found; Pirate101 will be unavailable in this build.")
 
 
 # The Windows version resource is derived from tool_version rather than read
@@ -143,7 +155,7 @@ _version_file = _render_version_info()
 a = Analysis(
     ['Deimos.py'],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

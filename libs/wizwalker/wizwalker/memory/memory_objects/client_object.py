@@ -18,6 +18,7 @@ class ClientObject(CoreObject):
     """
     Base class for ClientObjects
     """
+    WIZ_TYPE = "ClientObject"
     async def try_get_inventory_behavior(self) -> ClientWizInventoryBehavior | None:
         base = await self.search_behavior_by_name("WizardInventoryBehavior")
         if base:
@@ -170,7 +171,7 @@ class ClientObject(CoreObject):
         """
         This client object's character id
         """
-        return await self.read_value_from_offset(448, Primitive.uint64)
+        return await self.read_value_from_member("m_characterId", Primitive.uint64)
 
     async def write_character_id(self, character_id: int):
         """
@@ -179,7 +180,7 @@ class ClientObject(CoreObject):
         Args:
             character_id: The character id to write
         """
-        await self.write_value_to_offset(448, character_id, Primitive.uint64)
+        await self.write_value_to_member("m_characterId", character_id, Primitive.uint64)
 
     # Note: not defined
     async def game_stats(self) -> Optional[DynamicGameStats]:

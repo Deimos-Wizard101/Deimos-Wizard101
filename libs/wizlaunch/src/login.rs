@@ -1,4 +1,5 @@
 use crate::errors::VaultError;
+use crate::game::Game;
 use std::ffi::c_void;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -6,6 +7,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPMODULE32,
 };
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
@@ -32,6 +34,24 @@ const HOOK_PATTERN: &[Option<u8>] = &[
     Some(0xFF), Some(0x50), Some(0x70), Some(0x84),
 ];
 const HOOK_INSTR_LEN: usize = 7;
+
+// ── Pirate101 (x86) ────────────────────────────────────────────────
+// Pirate.exe has no command dispatcher that takes a bare string the way
+// WizardGraphicalClient.exe does; its login is raised by the registered console
+// command handler. So the string goes to the console executor,
+// `ConsoleCommands::Execute(const std::string*)` (__cdecl, AL=1 when the command
+// was found), which parses it and calls the handler with the object it was
+// registered against -- no game-client pointer needed on our side.
+const PIRATE_EXECUTOR_PATTERN: &str =
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 83 EC 50 56 A1 ?? ?? ?? ?? 33 C4 50 \
+     8D 44 24 58 64 A3 00 00 00 00 6A 10 8D 4C 24 2C C7 44 24 0C 00 00 00 00 \
+     E8 ?? ?? ?? ?? 68 ?? ?? ?? ?? 8D 4C 24 10 C7 44 24 64 00 00 00 00 \
+     FF 15 ?? ?? ?? ?? 8B 74 24 68";
+// Window-manager accessor on the UI thread; its first eight bytes
+// (mov esi,ecx; mov ecx,[esi+disp32]) are whole and position-independent.
+const PIRATE_UI_SITE_PATTERN: &str =
+    "8B F1 8B 8E ?? 00 00 00 85 C9 75 ?? 32 C0 E9 ?? ?? ?? ?? 8B 01";
+const PIRATE_UI_SITE_LEN: usize = 8;
 
 // ── Remote process helpers ─────────────────────────────────────────
 
@@ -144,7 +164,9 @@ impl Drop for RemoteProcess {
 fn find_module(pid: u32, name: &str) -> Result<(u64, u32), VaultError> {
     let name_lower = name.to_lowercase();
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid)
+        // SNAPMODULE32 as well: without it a 64-bit wizlaunch gets an empty
+        // module list for the 32-bit Pirate101 client.
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
             .map_err(|e| VaultError::LoginFailed(format!("CreateToolhelp32Snapshot: {e}")))?;
 
         let mut entry: MODULEENTRY32W = std::mem::zeroed();
@@ -177,6 +199,15 @@ fn find_module(pid: u32, name: &str) -> Result<(u64, u32), VaultError> {
 fn scan_exact(data: &[u8], pattern: &[u8]) -> Option<usize> {
     data.windows(pattern.len())
         .position(|w| w == pattern)
+}
+
+/// "8B F1 ?? 00" -> [Some(0x8b), Some(0xf1), None, Some(0)].  Keeping the
+/// patterns as text means they read identically to the Python backend's.
+fn parse_pattern(pattern: &str) -> Vec<Option<u8>> {
+    pattern
+        .split_whitespace()
+        .map(|part| u8::from_str_radix(part, 16).ok())
+        .collect()
 }
 
 /// Wildcard pattern scan (None = any byte).  Returns offset within `data`.
@@ -289,13 +320,17 @@ fn build_string_struct(data_addr: u64, len: usize) -> [u8; 32] {
 
 // ── Public API ─────────────────────────────────────────────────────
 
-/// Log in to a Wizard101 instance using buffer-write injection.
+/// Log in to a running client using buffer-write injection.
 ///
 /// Credentials are written directly into the game process memory and dispatched
 /// through the game's own command handler.  They never appear in any Python-
-/// accessible location.
-pub fn login_to_instance(hwnd: isize, username: &str, password: &str) -> Result<(), VaultError> {
-    // 1. Get PID from window handle
+/// accessible location, nor on the command line.
+pub fn login_to_instance(
+    hwnd: isize,
+    username: &str,
+    password: &str,
+    game: &Game,
+) -> Result<(), VaultError> {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(
@@ -306,8 +341,178 @@ pub fn login_to_instance(hwnd: isize, username: &str, password: &str) -> Result<
     if pid == 0 {
         return Err(VaultError::LoginFailed("Could not get PID from window handle".into()));
     }
+    if game.id == "pirate101" {
+        return login_pirate(pid, username, password, game);
+    }
+    login_wizard(pid, username, password)
+}
 
-    // 2. Open the game process
+/// The Pirate101 (x86) client: hand "Login <user> <pass>" to the console
+/// executor from a guarded one-shot payload on the UI thread.
+fn login_pirate(pid: u32, username: &str, password: &str, game: &Game) -> Result<(), VaultError> {
+    // The client splits the command on whitespace, so a space would shift or add
+    // arguments.
+    for (label, value) in [("username", username), ("password", password)] {
+        if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(VaultError::LoginFailed(format!(
+                "Pirate101 {label} cannot be empty or contain spaces or control \
+                 characters: the client parses the login command by whitespace"
+            )));
+        }
+    }
+    let command = format!("Login {username} {password}");
+
+    let proc = RemoteProcess::open(pid)?;
+    let (mod_base, mod_size) = find_module(pid, game.exe)?;
+    let module_mem = proc.read(mod_base, mod_size as usize)?;
+
+    let executor = mod_base
+        + scan_wild(&module_mem, &parse_pattern(PIRATE_EXECUTOR_PATTERN)).ok_or_else(|| {
+            VaultError::LoginFailed("Pirate101 console executor pattern not found".into())
+        })? as u64;
+    let site = mod_base
+        + scan_wild(&module_mem, &parse_pattern(PIRATE_UI_SITE_PATTERN)).ok_or_else(|| {
+            VaultError::LoginFailed("Pirate101 UI dispatch site pattern not found".into())
+        })? as u64;
+
+    let orig_instr = proc.read(site, PIRATE_UI_SITE_LEN)?;
+
+    let bytes = command.as_bytes();
+    let text_addr = proc.alloc(bytes.len() + 1, false)?;
+    let string_addr = proc.alloc(28, false)?;
+    let flag_addr = proc.alloc(8, false)?;
+    let block_addr = proc.alloc_near(site, 256)?;
+    let allocs = [text_addr, string_addr, flag_addr, block_addr];
+
+    let result = (|| -> Result<(), VaultError> {
+        // Unknown commands are written to Captains.log verbatim. Probe with a bare
+        // "Login", which its handler ignores, so credentials are only sent once
+        // the client has registered the command.
+        proc.write(string_addr, &build_pirate_string(0, b"Login"))?;
+        proc.write(flag_addr, &[0u8; 8])?;
+
+        let block = build_pirate_payload(
+            block_addr,
+            flag_addr as u32,
+            string_addr as u32,
+            executor as u32,
+            &orig_instr,
+            site + PIRATE_UI_SITE_LEN as u64,
+        );
+        proc.write(block_addr, &block)?;
+
+        let mut jmp = vec![0xE9u8];
+        jmp.extend_from_slice(&(((block_addr as i64) - (site as i64 + 5)) as i32).to_le_bytes());
+        jmp.resize(PIRATE_UI_SITE_LEN, 0x90);
+        proc.write(site, &jmp)?;
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let run = || -> Result<bool, VaultError> {
+            proc.write(flag_addr, &[0x01, 0x00])?;
+            while proc.read(flag_addr, 1)?[0] != 0x02 {
+                if Instant::now() > deadline {
+                    return Err(VaultError::LoginFailed(
+                        "timed out waiting for the Pirate101 UI thread to run the login command".into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(proc.read(flag_addr + 1, 1)?[0] != 0)
+        };
+        while !run()? {
+            if Instant::now() > deadline {
+                return Err(VaultError::LoginFailed(
+                    "the Pirate101 client never registered its Login command".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        let mut text = bytes.to_vec();
+        text.push(0);
+        proc.write(text_addr, &text)?;
+        proc.write(string_addr, &build_pirate_string(text_addr as u32, bytes))?;
+        if !run()? {
+            return Err(VaultError::LoginFailed(
+                "the Pirate101 client rejected the login command".into(),
+            ));
+        }
+        Ok(())
+    })();
+
+    // A payload that never finished is still live on the UI thread; restoring
+    // the site and freeing the block underneath it would crash the client.
+    let running = matches!(proc.read(flag_addr, 1), Ok(b) if b[0] == 0x03);
+    if !running {
+        let _ = proc.write(site, &orig_instr);
+        let _ = proc.write(text_addr, &vec![0u8; bytes.len() + 1]);
+        for &a in &allocs {
+            let _ = proc.free(a);
+        }
+    }
+    result
+}
+
+/// The client links MSVCP80, whose x86 std::string is 28 bytes: allocator @0,
+/// inline buffer or pointer @4, size @0x14, capacity @0x18 (>= 16: pointer).
+fn build_pirate_string(address: u32, text: &[u8]) -> [u8; 28] {
+    let mut s = [0u8; 28];
+    let capacity = if text.len() < 16 {
+        s[4..4 + text.len()].copy_from_slice(text);
+        15
+    } else {
+        s[4..8].copy_from_slice(&address.to_le_bytes());
+        text.len()
+    };
+    s[0x14..0x18].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    s[0x18..0x1c].copy_from_slice(&(capacity as u32).to_le_bytes());
+    s
+}
+
+/// Guarded one-shot payload: runs on every hit of the UI site, acts only when
+/// the flag is armed.  Flag states: 1 armed, 3 running (the executor pumps UI,
+/// so re-entry has to be blocked), 2 done, with AL stored in the next byte.
+fn build_pirate_payload(
+    block_addr: u64,
+    flag_addr: u32,
+    string_addr: u32,
+    executor: u32,
+    orig_instr: &[u8],
+    ret_addr: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0xC6, 0x05]);                  // mov byte [flag],3
+    body.extend_from_slice(&flag_addr.to_le_bytes());
+    body.push(0x03);
+    body.push(0x68);                                        // push string
+    body.extend_from_slice(&string_addr.to_le_bytes());
+    body.push(0xB8);                                        // mov eax, executor
+    body.extend_from_slice(&executor.to_le_bytes());
+    body.extend_from_slice(&[0xFF, 0xD0]);                  // call eax
+    body.extend_from_slice(&[0x83, 0xC4, 0x04]);            // add esp,4
+    body.push(0xA2);                                        // mov [flag+1], al
+    body.extend_from_slice(&(flag_addr + 1).to_le_bytes());
+    body.extend_from_slice(&[0xC6, 0x05]);                  // mov byte [flag],2
+    body.extend_from_slice(&flag_addr.to_le_bytes());
+    body.push(0x02);
+    debug_assert!(body.len() < 128, "body must fit a jne rel8");
+
+    let mut bc = Vec::new();
+    bc.extend_from_slice(&[0x9C, 0x60]);                    // pushfd; pushad
+    bc.extend_from_slice(&[0x80, 0x3D]);                    // cmp byte [flag],1
+    bc.extend_from_slice(&flag_addr.to_le_bytes());
+    bc.push(0x01);
+    bc.extend_from_slice(&[0x75, body.len() as u8]);        // jne past body
+    bc.extend_from_slice(&body);
+    bc.extend_from_slice(&[0x61, 0x9D]);                    // popad; popfd
+    bc.extend_from_slice(orig_instr);
+    bc.push(0xE9);                                          // jmp back
+    let from = block_addr + bc.len() as u64 + 4;
+    bc.extend_from_slice(&((ret_addr as i64 - from as i64) as i32).to_le_bytes());
+    bc
+}
+
+fn login_wizard(pid: u32, username: &str, password: &str) -> Result<(), VaultError> {
+    // 1. Open the game process
     let proc = RemoteProcess::open(pid)?;
 
     // 3. Find WizardGraphicalClient.exe module

@@ -3,6 +3,8 @@ import os
 import shutil
 from pathlib import Path
 
+from src.app_dirs import data_dir
+
 
 DEFAULT_THEME = {
     "bg_color": "#1e1e1e",
@@ -14,12 +16,19 @@ DEFAULT_THEME = {
 }
 
 DEFAULT_SETTINGS = {
+    # The game Deimos was last set to
+    "game": "wizard101",
     # [settings]
     "speed_multiplier": 5.0,
+    "combat_speedup": 5.0,
+    "use_wounded_companions": True,
+    "pick_companions": True,
+    "pick_powers": True,
     "use_potions": True,
     "rich_presence": True,
     "drop_logging": True,
     "use_anti_afk": True,
+    "auto_puzzle": False,
     "buy_potions": True,
     # [gui]
     "on_top": True,
@@ -46,6 +55,8 @@ DEFAULT_SETTINGS = {
     # automatic camera-aspect correction so the 3D view fills any window size
     # undistorted. Disable to leave game windows untouched.
     "client_resizing": True,
+    # Split long teleports into hops so the server accepts them. Off = single direct teleport.
+    "chained_teleport": True,
     # [launcher]
     "remember_chosen_clients": False,
     # Verify/patch game files (via the bundled wizpatch binary) before launching.
@@ -65,6 +76,7 @@ _INI_SETTINGS_MAP = {
     ("settings", "rich_presence"): ("rich_presence", bool),
     ("settings", "drop_logging"): ("drop_logging", bool),
     ("settings", "use_anti_afk"): ("use_anti_afk", bool),
+    ("settings", "auto_puzzle"): ("auto_puzzle", bool),
     ("settings", "buy_potions"): ("buy_potions", bool),
     ("gui", "on_top"): ("on_top", bool),
     ("gui", "theme"): ("theme", str),
@@ -105,6 +117,9 @@ DEFAULT_HOTKEYS = {
     "toggle_auto_pet": None,
     "toggle_auto_potion": None,
     "toggle_drops": None,
+    "toggle_combat_speedup": None,
+    "toggle_auto_chest": None,
+    "toggle_auto_wisps": None,
 }
 
 # Maps ini key names -> action_id
@@ -125,15 +140,13 @@ _INI_KEY_MAP = {
 
 
 def _theme_path() -> Path:
-    appdata = os.environ.get("APPDATA", "")
-    return Path(appdata) / "Deimos" / "default_theme.json"
+    return data_dir() / "default_theme.json"
 
 
 class DeimosSettings:
     def __init__(self, settings_path: str | None = None):
         if settings_path is None:
-            appdata = os.environ.get("APPDATA", "")
-            settings_dir = Path(appdata) / "Deimos"
+            settings_dir = data_dir()
             settings_dir.mkdir(parents=True, exist_ok=True)
             self._path = settings_dir / "settings.json"
         else:

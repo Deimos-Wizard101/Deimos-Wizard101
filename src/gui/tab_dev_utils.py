@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 
+from src import game_mode
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import centered_label, repo_icon_btn
 from src.gui.widgets import AnimatedStackedWidget
@@ -28,6 +29,7 @@ def build_dev_utils_tab(ctx):
     outer.addLayout(tab_layout, 1)
 
     dev_inputs = {}
+    wizard_widgets = []  # what only Wizard101 has a use for
     sc = ctx.stroke_color
 
     worlds = ['WizardCity', 'Krokotopia', 'Marleybone', 'MooShu', 'DragonSpire', 'Grizzleheim', 'Celestia', 'Wysteria', 'Zafaria', 'Avalon', 'Azteca', 'Khrysalis', 'Polaris', 'Mirage', 'Empyrea', 'Karamelle', 'Lemuria']
@@ -80,6 +82,8 @@ def build_dev_utils_tab(ctx):
     for label, tag, icon_svg, wtype, extra in _dev_fields:
         if wtype == 'header':
             hdr = QLabel(f"<b>{label}</b>")
+            if label == ctx.tl('navigation'):
+                wizard_widgets.append(hdr)
             dev_scroll_layout.addWidget(hdr)
             continue
 
@@ -104,6 +108,8 @@ def build_dev_utils_tab(ctx):
         dev_inputs[tag] = widget
         ctx.widget_tags[tag] = widget
         row.addWidget(widget, 1)
+        if tag in ('ZoneInput', 'WorldInput', 'PetWorldInput'):
+            wizard_widgets += [icon_label, widget]
 
         dev_scroll_layout.addLayout(row)
 
@@ -202,10 +208,15 @@ def build_dev_utils_tab(ctx):
     indiv_col.setSpacing(4)
     indiv_col.setAlignment(Qt.AlignmentFlag.AlignHCenter)
     indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('custom_tp'), custom_tp_callback))
-    indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('go_to_zone'), go_to_zone_callback))
-    indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('go_to_world'), go_to_world_callback))
-    indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('go_to_bazaar'), go_to_bazaar_callback))
-    indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('refill_potions'), refill_potions_callback))
+    for label, cb in [
+        (ctx.tl('go_to_zone'), go_to_zone_callback),
+        (ctx.tl('go_to_world'), go_to_world_callback),
+        (ctx.tl('go_to_bazaar'), go_to_bazaar_callback),
+        (ctx.tl('refill_potions'), refill_potions_callback),
+    ]:
+        btn = ctx.registry.styled_btn(label, cb, game=game_mode.WIZARD)
+        wizard_widgets.append(btn)
+        indiv_col.addWidget(btn)
     indiv_col.addWidget(ctx.registry.styled_btn(ctx.tl('set_scale'), set_scale_callback))
     btn_stack.addWidget(indiv_page)
 
@@ -240,7 +251,7 @@ def build_dev_utils_tab(ctx):
         (ctx.tl('mass_go_to_bazaar'), mass_go_to_bazaar_callback),
         (ctx.tl('mass_refill_potions'), mass_refill_potions_callback),
     ]:
-        btn = ctx.registry.styled_btn(label, cb)
+        btn = ctx.registry.styled_btn(label, cb, game=game_mode.WIZARD)
         _mass_widgets.append(btn)
         mass_col.addWidget(btn)
 
@@ -267,6 +278,14 @@ def build_dev_utils_tab(ctx):
     indiv_toggle_btn.clicked.connect(_show_individual)
     mass_toggle_btn.clicked.connect(_show_mass)
     _update_toggle_style(False)
+
+    def _show_game_widgets():
+        wizard = ctx.game == game_mode.WIZARD
+        if not wizard and _mass_active[0]:
+            _show_individual()
+        for w in (*wizard_widgets, indiv_toggle_btn, mass_toggle_btn):
+            w.setVisible(wizard)
+    ctx.on_game_change.append(_show_game_widgets)
 
     right_layout.addStretch()
     tab_layout.addWidget(right_panel)

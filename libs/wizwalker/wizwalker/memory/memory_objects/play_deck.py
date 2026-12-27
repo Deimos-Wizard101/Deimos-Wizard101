@@ -27,14 +27,15 @@ class DynamicPlayDeck(DynamicMemoryObject, PlayDeck):
 
 
 class PlaySpellData(PropertyClass):
+    WIZ_TYPE = "PlaySpellData"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def template_id(self) -> int:
-        return await self.read_value_from_offset(72, Primitive.uint32)
+        return await self.read_value_from_member("m_templateID", Primitive.uint32)
 
     async def enchantment(self) -> int:
-        return await self.read_value_from_offset(76, Primitive.uint32)
+        return await self.read_value_from_member("m_enchantment", Primitive.uint32)
 
 
 class DynamicPlaySpellData(DynamicMemoryObject, PlaySpellData):

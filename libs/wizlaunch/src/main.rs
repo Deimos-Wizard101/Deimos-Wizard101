@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::process;
 
-use wizlaunch::{credential_store, credui, launcher, login, metadata, steam};
+use wizlaunch::{credential_store, credui, game, launcher, login, metadata, steam};
 
 const DEFAULT_LOGIN_SERVER: &str = "login.us.wizard101.com:12000";
 
@@ -23,7 +23,8 @@ fn usage() {
          \n\
          Options:\n\
          \n\
-           --path <game_path>                     Path to Wizard101 install\n\
+           --path <game_path>                     Path to the game install\n\
+           --game <wizard101|pirate101>           Which client to start (default: wizard101)\n\
            --server <host:port>                   Login server (default: {DEFAULT_LOGIN_SERVER})\n\
            --timeout <secs>                       Window detection timeout (default: 30)\n\
            --steam                                Launch in Steam mode (-ST; ensures Steam is\n\
@@ -97,7 +98,8 @@ fn cmd_delete(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_launch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut nicknames: Vec<String> = Vec::new();
     let mut game_path: Option<String> = None;
-    let mut login_server = DEFAULT_LOGIN_SERVER.to_string();
+    let mut login_server: Option<String> = None;
+    let mut game_id: Option<String> = None;
     let mut timeout_secs: u64 = 30;
     let mut steam = false;
 
@@ -113,7 +115,11 @@ fn cmd_launch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--server" => {
                 i += 1;
-                login_server = args.get(i).ok_or("--server requires a value")?.clone();
+                login_server = Some(args.get(i).ok_or("--server requires a value")?.clone());
+            }
+            "--game" => {
+                i += 1;
+                game_id = Some(args.get(i).ok_or("--game requires a value")?.clone());
             }
             "--timeout" => {
                 i += 1;
@@ -132,28 +138,30 @@ fn cmd_launch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("Usage: wizlaunch launch <nick> [nicks...] [--path <path>] [--server <host:port>] [--steam]".into());
     }
 
-    let game_path = game_path.unwrap_or_else(|| detect_game_path());
+    let game = game::resolve(game_id.as_deref())?;
+    let game_path = game_path.unwrap_or_else(|| detect_game_path(game));
+    let login_server = login_server.unwrap_or_else(|| game.default_login_server.to_string());
 
     if steam {
         println!("Ensuring Steam is running and signed in...");
         steam::ensure_steam_ready(steam::STEAM_LOGIN_TIMEOUT_SECS)?;
-        steam::ensure_steam_appid(&game_path)?;
+        steam::ensure_steam_appid(&game_path, game.steam_app_id)?;
     }
 
-    let mut known: HashSet<isize> = launcher::get_wizard_handles().into_iter().collect();
+    let mut known: HashSet<isize> = launcher::get_game_handles(game).into_iter().collect();
 
     for nickname in &nicknames {
         println!("Launching '{nickname}'...");
-        launcher::launch_game(&game_path, &login_server, steam)?;
+        let (username, password) = credential_store::read_credential(nickname)?;
+        launcher::launch_game(&game_path, &login_server, steam, game)?;
 
-        match launcher::wait_for_new_handle(&known, timeout_secs) {
+        match launcher::wait_for_new_handle(&known, timeout_secs, game) {
             Ok(handle) => {
                 known.insert(handle);
                 launcher::enable_window(handle, false);
                 std::thread::sleep(std::time::Duration::from_secs(2));
 
-                let (username, password) = credential_store::read_credential(nickname)?;
-                login::login_to_instance(handle, &username, &password)?;
+                login::login_to_instance(handle, &username, &password, game)?;
 
                 launcher::enable_window(handle, true);
                 println!("  Logged in '{nickname}' (handle {handle}).");
@@ -167,9 +175,10 @@ fn cmd_launch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn detect_game_path() -> String {
-    let steam = r"C:\Program Files (x86)\Steam\steamapps\common\Wizard101";
-    let default = r"C:\ProgramData\KingsIsle Entertainment\Wizard101";
+fn detect_game_path(game: &game::Game) -> String {
+    let folder = if game.id == "pirate101" { "Pirate101" } else { "Wizard101" };
+    let steam = &format!(r"C:\Program Files (x86)\Steam\steamapps\common\{folder}");
+    let default = &format!(r"C:\ProgramData\KingsIsle Entertainment\{folder}");
     if std::path::Path::new(steam).is_dir() {
         steam.to_string()
     } else {

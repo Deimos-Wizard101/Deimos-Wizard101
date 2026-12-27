@@ -1,10 +1,16 @@
 import asyncio
 import ctypes
 import ctypes.wintypes
+import sys
 
 import wizwalker
 from wizwalker import user32
 from wizwalker.memory.hooks import MouselessCursorMoveHook
+
+if sys.platform == "darwin":
+    from wizwalker import _macos as _linux  # same OS-boundary surface
+elif sys.platform != "win32":
+    from wizwalker import _linux
 
 
 class MouseHandler:
@@ -19,8 +25,10 @@ class MouseHandler:
         # only for context managing
         self._ref_lock = None
         self._ref_count = 0
-        # Make our app dpi aware so scaling works for free
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        # Make our app dpi aware so scaling works for free (Windows only).
+        import sys as _sys
+        if _sys.platform == "win32":
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
     async def __aenter__(self):
         if self._ref_lock is None:
@@ -41,9 +49,15 @@ class MouseHandler:
                 await self._deactivate_mouseless()
     
     async def _activate_mouseless(self):
+        # Linux drives the real X11 pointer via xdotool, so no in-game cursor
+        # hook is needed; the context manager still ref-counts, just no-ops here.
+        if sys.platform != "win32":
+            return
         await self.client.hook_handler.activate_mouseless_cursor_hook()
 
     async def _deactivate_mouseless(self):
+        if sys.platform != "win32":
+            return
         await self.client.hook_handler.deactivate_mouseless_cursor_hook()
 
     async def activate_mouseless(self):
@@ -134,6 +148,31 @@ class MouseHandler:
             sleep_duration: How long to sleep between messages
             use_post: If PostMessage should be used instead of SendMessage
         """
+        if sys.platform != "win32":
+            # Mouseless click: deliver a synthetic button event straight to the
+            # game's X window (zhol.X11Input) at window-relative (x, y). The real
+            # pointer never moves and the window needn't be foreground. The native
+            # call holds the press briefly (Wine ignores a zero-length press), so
+            # run it off the event loop. Then park the game pointer off-client to
+            # clear the hover, matching Windows.
+            button = 3 if right_click else 1
+            hold_ms = int(sleep_duration * 1000) if sleep_duration > 0 else 40
+            if self.click_lock is None:
+                self.click_lock = asyncio.Lock()
+            async with self.click_lock:
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(
+                    None,
+                    _linux.synthetic_click,
+                    self.client.window_handle, x, y, button, hold_ms,
+                )
+                await loop.run_in_executor(
+                    None,
+                    _linux.synthetic_move,
+                    self.client.window_handle, -100, -100,
+                )
+            return
+
         # We don't have to check if the hook is active since it will just error
         if right_click:
             button_down_message = 0x204
@@ -181,6 +220,18 @@ class MouseHandler:
             convert_from_client: If the position should be converted from client to screen
             use_post: If PostMessage should be used instead of SendMessage
         """
+        if sys.platform != "win32":
+            # Mouseless move: synthetic MotionNotify to the game window at
+            # window-relative (client) coords — the real pointer doesn't move.
+            # Absolute screen coords (rare) still go through the real pointer.
+            if convert_from_client:
+                await asyncio.get_event_loop().run_in_executor(
+                    None, _linux.synthetic_move, self.client.window_handle, x, y
+                )
+            else:
+                _linux.move_mouse_abs(x, y)
+            return None
+
         if use_post:
             send_method = user32.PostMessageW
         else:

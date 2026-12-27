@@ -17,6 +17,7 @@ class CombatHandler:
         self.client = client
 
         self._spell_check_boxes = None
+        self._hand_window = None
 
     async def handle_round(self):
         """
@@ -42,6 +43,7 @@ class CombatHandler:
             await self.wait_until_next_round(round_number)
 
         self._spell_check_boxes = None
+        self._hand_window = None
 
     async def wait_for_planning_phase(self, sleep_time: float = 0.5):
         """
@@ -92,14 +94,24 @@ class CombatHandler:
         """
         return await self.client.in_battle()
 
+    async def get_hand_window(self):
+        if self._hand_window is None:
+            window = self.client.root_window
+            # This is the combat hand path, not a cached card layout. Spell
+            # identities and rectangles are still read when used.
+            for name in ('WorldView', 'PlanningPhase', 'Alignment',
+                         'PlanningPhaseSubWindow', 'SpellSelection', 'Hand'):
+                window = await window.get_child_by_name(name)
+            self._hand_window = window
+        return self._hand_window
+
     async def _get_card_windows(self):
         # these can be cached bc they are static
         if self._spell_check_boxes:
             return self._spell_check_boxes
 
-        spell_checkbox_windows = await self.client.root_window.get_windows_with_type(
-            "SpellCheckBox"
-        )
+        hand = await self.get_hand_window()
+        spell_checkbox_windows = await hand.get_windows_with_type("SpellCheckBox")
         spell_checkbox_windows = [x for x in spell_checkbox_windows if await x.name() != "PetCard"]
 
         self._spell_check_boxes = spell_checkbox_windows
@@ -119,6 +131,17 @@ class CombatHandler:
                 cards.append(card)
 
         return cards
+
+    async def get_num_card_windows(self) -> int:
+        """Count live slots without sorting cards or reading their spell data.
+
+        Slot handles already belong to this battle's cached UI; visibility is
+        read again on every poll. Card identities and positions are never cached.
+        """
+        return sum([
+            WindowFlags.visible in await window.flags()
+            for window in await self._get_card_windows()
+        ])
 
     async def get_cards_with_predicate(self, pred: Callable) -> List[CombatCard]:
         """

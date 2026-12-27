@@ -55,6 +55,17 @@ async def get_camera_state(client):
 	}
 
 
+def pirate_camera_state(view):
+	"""The same for a Pirate101 client, from its `camera_view()`."""
+	state = dict(zip(('cam_x', 'cam_y', 'cam_z'), view['position']))
+	for name, axis in (('fwd', 'forward'), ('right', 'right'), ('up', 'up')):
+		state.update(zip((f'{name}_x', f'{name}_y', f'{name}_z'), view[axis]))
+	for name, sides in (('vp', 'frustum'), ('sp', 'port')):
+		state.update(zip((f'{name}_left', f'{name}_right', f'{name}_top', f'{name}_bottom'), view[sides]))
+	state['client_w'], state['client_h'] = view['size']
+	return state
+
+
 def project_point(cam, x, y, z):
 	"""Project a world-space point using pre-fetched camera state.
 

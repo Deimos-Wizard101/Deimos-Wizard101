@@ -5,6 +5,7 @@ class ClientZone(PropertyClass):
     """
     Base class for ClientZones
     """
+    WIZ_TYPE = "ClientZone"
 
     async def read_base_address(self) -> int:
         raise NotImplementedError()
@@ -13,7 +14,7 @@ class ClientZone(PropertyClass):
         """
         This client zone's zone id
         """
-        return await self.read_value_from_offset(72, Primitive.int64)
+        return await self.read_value_from_member("m_id", Primitive.int64)
 
     async def write_zone_id(self, zone_id: int):
         """
@@ -22,13 +23,13 @@ class ClientZone(PropertyClass):
         Args:
             zone_id: The zone id to write
         """
-        await self.write_value_to_offset(72, zone_id, Primitive.int64)
+        await self.write_value_to_member("m_id", zone_id, Primitive.int64)
 
     async def zone_name(self) -> str:
         """
         This client zone's zone name
         """
-        return await self.read_string_from_offset(88)
+        return await self.read_string_from_offset(self._member_offset("m_name"))
 
     async def write_zone_name(self, zone_name: str):
         """
@@ -37,7 +38,7 @@ class ClientZone(PropertyClass):
         Args:
             zone_name: The zone name to write
         """
-        await self.write_string_to_offset(88, zone_name)
+        await self.write_string_to_offset(self._member_offset("m_name"), zone_name)
 
 
 class DynamicClientZone(DynamicMemoryObject, ClientZone):

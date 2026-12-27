@@ -1,5 +1,6 @@
 import html
 import re
+import subprocess
 import webbrowser
 
 import pyperclip
@@ -7,11 +8,11 @@ import pyperclip
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QListWidget, QListWidgetItem, QWidget, QMenu, QProgressBar,
-    QComboBox, QPlainTextEdit, QFormLayout,
+    QComboBox, QPlainTextEdit, QFormLayout, QMessageBox,
 )
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QTimer
 
-from src import bot_registry
+from src import bot_registry, macos_input_access
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import launcher_small_icon_btn, spinning_loader_widget
 
@@ -468,6 +469,7 @@ def show_entity_list_popup(parent, send_queue, widget_tags, tabs, dev_tab, camer
         for entry in entries:
             item = QListWidgetItem(entry['display'])
             item.setData(Qt.ItemDataRole.UserRole, {
+                'entity': entry.get('entity'),
                 'x': entry['x'], 'y': entry['y'], 'z': entry['z'],
                 'height': entry.get('height', 170.0),
                 'gid': entry.get('gid', 0),
@@ -498,7 +500,7 @@ def show_entity_list_popup(parent, send_queue, widget_tags, tabs, dev_tab, camer
         if item:
             data = item.data(Qt.ItemDataRole.UserRole)
             if data:
-                send_queue.put(GUICommand(GUICommandType.HighlightEntity, (data['x'], data['y'], data['z'], data['height'])))
+                send_queue.put(GUICommand(GUICommandType.HighlightEntity, (data['entity'], data['height'])))
 
     def on_select(item):
         if item:
@@ -566,3 +568,32 @@ def show_entity_list_popup(parent, send_queue, widget_tags, tabs, dev_tab, camer
 
     dialog.show()
     return dialog
+
+
+def offer_input_access(window, tl):
+    """On a Mac, have macOS ask for the permission to press keys if Deimos lacks it."""
+    if not macos_input_access.is_missing():
+        return
+    box = QMessageBox(QMessageBox.Icon.Question, tl('input_access'), tl('input_access_prompt'), parent=window)
+    renew = box.addButton(tl('input_access_renew'), QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    if box.clickedButton() is not renew:
+        return
+    try:
+        macos_input_access.request()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        QMessageBox.warning(window, tl('input_access'), tl('input_access_failed').format(exc))
+        return
+
+    timer = QTimer(window)
+
+    def check():
+        if macos_input_access.is_missing():
+            return
+        timer.stop()
+        text = 'input_access_restart' if macos_input_access.needs_restart() else 'input_access_ready'
+        QMessageBox.information(window, tl('input_access'), tl(text))
+
+    timer.timeout.connect(check)
+    timer.start(1000)

@@ -89,7 +89,8 @@ class ActionRegistry:
                 self.do_rebind(action_id, None, None)
         btn.customContextMenuRequested.connect(_on_context)
 
-    def styled_btn(self, label, callback=None, action_id=None):
+    def styled_btn(self, label, callback=None, action_id=None, game=None):
+        """`game` marks an action that exists in only that game."""
         btn = QPushButton(label)
         btn.setStyleSheet(self.btn_style)
         self._styled_buttons.append(btn)
@@ -104,6 +105,7 @@ class ActionRegistry:
             if aid not in self.meta:
                 cat = getattr(self._ctx, 'current_tab_name', '') if self._ctx else ''
                 self.register(aid, label, cat, callback)
+                self.meta[aid]['game'] = game
             self.make_bindable(btn, aid)
         return btn
 

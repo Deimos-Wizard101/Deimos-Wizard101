@@ -22,24 +22,25 @@ from .basic_chat_player import DynamicBasicChatPlayer
 
 
 class BasicChatChannelInfo(PropertyClass):
+    WIZ_TYPE = "BasicChatChannelInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def owner_character_id(self) -> int:
         """Owner character GID at offset 0x48."""
-        return await self.read_value_from_offset(0x48, Primitive.uint64)
+        return await self.read_value_from_member("m_ownerCharacterID", Primitive.uint64)
 
     async def owner_name_blob(self) -> str:
         """Owner packed/encoded name at offset 0x50."""
-        return await self.read_string_from_offset(0x50)
+        return await self.read_string_from_offset(self._member_offset("m_ownerNameBlob"))
 
     async def is_public(self) -> bool:
         """Whether this is a public channel at offset 0x70."""
-        return await self.read_value_from_offset(0x70, Primitive.bool)
+        return await self.read_value_from_member("m_isPublic", Primitive.bool)
 
     async def invite_all_cooldown_time(self) -> int:
         """Invite-all cooldown in seconds at offset 0x74."""
-        return await self.read_value_from_offset(0x74, Primitive.int32)
+        return await self.read_value_from_member("m_inviteAllCooldownTime", Primitive.int32)
 
     async def player_list(self) -> List[DynamicBasicChatPlayer]:
         """List of BasicChatPlayer members in this channel at offset 0x78."""

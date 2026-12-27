@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ _PROGRESS_RE = re.compile(r"\d+/\d+ files")
 # MiB) become non-zero. Watching the workers catches even small-file downloads
 # whose byte totals round to 0.0 MiB.
 _MIB_RE = re.compile(r"([\d.]+)\s*MiB\b")
+_FAILED_RE = re.compile(r"^Done\..* (\d+) failed")
 _WORKERS_RE = re.compile(r"small=\s*(\d+)\s+large=\s*(\d+)/")
 
 
@@ -51,7 +53,8 @@ def wizpatch_binary_path() -> Optional[Path]:
     """Locate the wizpatch binary, or ``None`` if it isn't available.
 
     Frozen builds carry it next to the bundle (added via ``Deimos.spec``); a dev
-    checkout uses the cargo build output under ``libs/wizpatch/target/release``.
+    checkout uses the cargo build output under ``libs/wizpatch/target/release``;
+    the Nix package puts it on ``PATH``.
     """
     if _is_frozen():
         p = Path(sys._MEIPASS) / _BINARY_NAME  # type: ignore[attr-defined]
@@ -59,22 +62,38 @@ def wizpatch_binary_path() -> Optional[Path]:
     # Dev: repo root is two levels up from this file (src/wizpatch_runner.py).
     repo_root = Path(__file__).resolve().parent.parent
     p = repo_root / "libs" / "wizpatch" / "target" / "release" / _BINARY_NAME
-    return p if p.exists() else None
+    if p.exists():
+        return p
+    installed = shutil.which(_BINARY_NAME)
+    return Path(installed) if installed else None
+
+
+def _selection(game: str, game_path: str) -> list[str]:
+    """The files to verify, and the platform whose list describes them."""
+    if game == "wizard101":
+        return ["Data/*", "Bin/*"]
+    # Pirate101 lists its client under the platform's name. Only the binaries:
+    # the config files beside them are rewritten by the official launcher.
+    steam = any(p.name.lower() == "steamapps" for p in Path(game_path).parents)
+    platform = "steam" if steam else "windows"
+    binaries = [f"{platform}/Bin/*.{ext}" for ext in ("exe", "dll")]
+    return ["Data/*", "Bin/*", *binaries, "--platform", platform]
 
 
 def patch_game_files(
     game_path: str,
     *,
+    game: str = "wizard101",
     revision: Optional[str] = None,
     timeout: float = 1800.0,
     status_cb: Optional[Callable[[str], None]] = None,
 ) -> bool:
-    """CRC-verify and patch the Wizard101 install at ``game_path``.
+    """CRC-verify and patch the ``game`` install at ``game_path``.
 
     Runs ``wizpatch patch Data/* Bin/* --path <game_path> [--revision …]``,
-    streaming its progress to the log. Returns ``True`` on a clean (exit 0) run,
-    ``False`` on any failure (binary missing, spawn error, timeout, non-zero
-    exit). Blocking — call it off the event loop (``asyncio.to_thread``).
+    streaming its progress to the log. Returns ``True`` when every file ended up
+    current, ``False`` on any failure (binary missing, spawn error, timeout,
+    non-zero exit, a file that would not download). Blocking — call it off the event loop (``asyncio.to_thread``).
 
     ``status_cb`` is invoked once with ``"patching"`` the moment a download begins
     (the caller has already shown "verifying"); it may run on a worker thread, so it
@@ -94,12 +113,12 @@ def patch_game_files(
     #     (wizlaunch runs the client directly, never the launcher); and
     #   • the platform wrapper dirs, whose stray files would otherwise be downloaded
     #     into a Steam install.
-    # The binary's default platform (windows on this Windows-only tool) is used for
-    # every install: its file list is the shared game content and fetches reliably,
+    # For Wizard101 the binary's default platform is used for every install: its file list is the shared game content and fetches reliably,
     # whereas the Steam file-list endpoint intermittently 403s (total failure). No
     # --verbose: it prints a line per file (thousands when already current); the
     # trailing "Done. …" summary is the right amount of log for a pre-launch verify.
-    args = [str(exe), "patch", "Data/*", "Bin/*", "--path", game_path]
+    args = [str(exe), "patch", "--game", game, "--path", game_path]
+    args += _selection(game, game_path)
     if revision:
         args += ["--revision", revision]
 
@@ -130,6 +149,7 @@ def patch_game_files(
     watchdog = threading.Timer(timeout, _kill_on_timeout)
     watchdog.start()
     patching_signaled = False
+    failed = 0
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -150,6 +170,9 @@ def patch_game_files(
                     except Exception:
                         pass
                 continue
+            summary = _FAILED_RE.search(line)
+            if summary:
+                failed = int(summary.group(1))
             logger.info(f"[wizpatch] {line}")
         proc.wait()
     except Exception as e:
@@ -161,6 +184,12 @@ def patch_game_files(
     if timed_out.is_set():
         logger.error(
             f"[wizpatch] patch timed out after {timeout:.0f}s; aborting verify."
+        )
+        return False
+    if proc.returncode == 0 and failed:
+        logger.warning(
+            f"[wizpatch] {failed} file(s) are out of date and could not be downloaded. "
+            "Run the official launcher once to update the game."
         )
         return False
     if proc.returncode == 0:

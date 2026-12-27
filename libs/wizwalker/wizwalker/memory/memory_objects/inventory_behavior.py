@@ -16,26 +16,27 @@ class ClientInventoryBehavior(InventoryBehaviorBase):
     pass
 
 class ClientWizInventoryBehavior(ClientInventoryBehavior):
+    WIZ_TYPE = "ClientWizInventoryBehavior"
     async def num_items_allowed(self) -> int:
-        return await self.read_value_from_offset(160, Primitive.int32)
+        return await self.read_value_from_member("m_numItemsAllowed", Primitive.int32)
 
     async def write_num_items_allowed(self, val: int):
-        await self.write_value_to_offset(160, val, Primitive.int32)
+        await self.write_value_to_member("m_numItemsAllowed", val, Primitive.int32)
 
     async def num_jewels_allowed(self) -> int:
-        return await self.read_value_from_offset(164, Primitive.int32)
+        return await self.read_value_from_member("m_numJewelsAllowed", Primitive.int32)
 
     async def write_num_jewels_allowed(self, val: int):
-        await self.write_value_to_offset(164, val, Primitive.int32)
+        await self.write_value_to_member("m_numJewelsAllowed", val, Primitive.int32)
 
     async def num_ce_emotes_allowed(self) -> int:
-        return await self.read_value_from_offset(168, Primitive.int32)
+        return await self.read_value_from_member("m_numCEEmotesAllowed", Primitive.int32)
 
     async def write_num_ce_emotes_allowed(self, val: int):
-        await self.write_value_to_offset(168, val, Primitive.int32)
+        await self.write_value_to_member("m_numCEEmotesAllowed", val, Primitive.int32)
 
     async def num_ce_teleports_allowed(self) -> int:
-        return await self.read_value_from_offset(172, Primitive.int32)
+        return await self.read_value_from_member("m_numCETeleportsAllowed", Primitive.int32)
 
     async def write_num_ce_teleports_allowed(self, val: int):
-        await self.write_value_to_offset(172, val, Primitive.int32)
+        await self.write_value_to_member("m_numCETeleportsAllowed", val, Primitive.int32)

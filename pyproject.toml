@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deimos-wizard101"
-version = "3.14.0"
+version = "3.15.0"
 description = "A Wizard101 automation tool"
 license = "GPL-3.0-only"
 requires-python = ">=3.13"
@@ -14,12 +14,17 @@ dependencies = [
     "pyperclip>=1.9.0",
     "PyQt6>=6.6.0",
     "pywin32>=306; sys_platform == 'win32'",
+    "evdev>=1.7.0; sys_platform == 'linux'",
+    "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices; sys_platform == 'darwin'",
     "cryptography>=42.0.0",
     "pyyaml>=6.0.1",
     "requests>=2.32.3",
     "thefuzz>=0.22.1",
     "wizwalker",
-    "wizsprinter",
+    "wizsprinter[pirate]",
+    "piratepacer",
     "wizlaunch",
     "kinif",
     "numpy>=2.4.6",
@@ -39,11 +44,12 @@ packages = ["src"]
 override-dependencies = ["pefile>=2024.8.26"]
 
 [tool.uv.workspace]
-members = ["libs/wizwalker", "libs/wizsprinter", "libs/wizlaunch", "libs/kinif"]
+members = ["libs/wizwalker", "libs/wizsprinter", "libs/piratepacer", "libs/wizlaunch", "libs/kinif"]
 
 [tool.uv.sources]
 wizwalker = { workspace = true }
 wizsprinter = { workspace = true }
+piratepacer = { workspace = true }
 wizlaunch = { workspace = true }
 kinif = { workspace = true }
 

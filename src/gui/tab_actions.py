@@ -3,6 +3,7 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QFileDialog, QPushButton, QLabel
 from PyQt6.QtCore import Qt
 
+from src import game_mode
 from src.gui.commands import GUICommand, GUICommandType
 from src.gui.helpers import centered_label, repo_icon_btn, add_recent, show_recent_menu
 
@@ -189,11 +190,30 @@ def build_combat_tab(ctx):
     layout.setContentsMargins(4, 4, 4, 4)
     header = QHBoxLayout()
     header.addWidget(centered_label(ctx.tl('advanced_warning')), 1)
-    header.addWidget(repo_icon_btn(ctx, ctx.svgs['readme'], ctx.tl('tooltip_wiki_playstyles'), f"{ctx.wiki_base}/Playstyles"))
+    guides = {
+        game_mode.WIZARD: f"{ctx.wiki_base}/Playstyles",
+        game_mode.PIRATE: f"{ctx.repo_base}/blob/main/README.md#pirate101-playstyles",
+    }
+    for game, url in guides.items():
+        guides[game] = repo_icon_btn(ctx, ctx.svgs['readme'], ctx.tl('tooltip_wiki_playstyles'), url)
+        header.addWidget(guides[game])
     layout.addLayout(header)
 
     editor = QTextEdit()
     ctx.widget_tags['combat_config'] = editor
+
+    # The games' playstyles are different languages, so each keeps its own text.
+    recents = {game_mode.WIZARD: 'combat', game_mode.PIRATE: 'pirate_combat'}
+    texts = {game: '' for game in recents}
+    shown = [ctx.game]
+
+    def show_game_playstyle():
+        texts[shown[0]] = editor.toPlainText()
+        shown[0] = ctx.game
+        editor.setPlainText(texts[ctx.game])
+        for game, button in guides.items():
+            button.setVisible(game == ctx.game)
+    ctx.on_game_change.append(show_game_playstyle)
     layout.addWidget(editor, 1)
 
     btn_row = QHBoxLayout()
@@ -204,7 +224,7 @@ def build_combat_tab(ctx):
             try:
                 with open(filepath) as f:
                     editor.setPlainText(f.read())
-                add_recent('combat', filepath)
+                add_recent(recents[ctx.game], filepath)
             except Exception:
                 pass
 
@@ -222,7 +242,7 @@ def build_combat_tab(ctx):
 
     recent_btn = ctx.registry.action_icon_btn(ctx.svgs['recent'], ctx.tl('recent_imports'), lambda: None)
     recent_btn.clicked.disconnect()
-    recent_btn.clicked.connect(lambda: show_recent_menu(ctx, 'combat', editor, recent_btn))
+    recent_btn.clicked.connect(lambda: show_recent_menu(ctx, recents[ctx.game], editor, recent_btn))
     btn_row.addStretch()
     btn_row.addWidget(recent_btn)
     btn_row.addWidget(ctx.registry.action_icon_btn(ctx.svgs['import'], ctx.tl('import_playstyle'), combat_import))

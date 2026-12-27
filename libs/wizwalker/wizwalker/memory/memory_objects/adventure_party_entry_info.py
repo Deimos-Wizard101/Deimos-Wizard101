@@ -33,47 +33,48 @@ from wizwalker.memory.memory_object import Primitive, DynamicMemoryObject, Prope
 
 
 class AdventurePartyEntryInfo(PropertyClass):
+    WIZ_TYPE = "AdventurePartyEntryInfo"
     async def read_base_address(self) -> int:
         raise NotImplementedError()
 
     async def character_gid(self) -> int:
-        return await self.read_value_from_offset(0x48, Primitive.uint64)
+        return await self.read_value_from_member("m_characterGID", Primitive.uint64)
 
     async def last_login_time(self) -> int:
-        return await self.read_value_from_offset(0x50, Primitive.uint32)
+        return await self.read_value_from_member("m_lastLoginTime", Primitive.uint32)
 
     async def party_join_time(self) -> int:
-        return await self.read_value_from_offset(0x54, Primitive.uint32)
+        return await self.read_value_from_member("m_partyJoinTime", Primitive.uint32)
 
     async def packed_name(self) -> str:
-        return await self.read_string_from_offset(0x58)
+        return await self.read_string_from_offset(self._member_offset("m_packedName"))
 
     async def level(self) -> int:
-        return await self.read_value_from_offset(0x78, Primitive.uint32)
+        return await self.read_value_from_member("m_level", Primitive.uint32)
 
     async def school(self) -> int:
-        return await self.read_value_from_offset(0x7C, Primitive.uint32)
+        return await self.read_value_from_member("m_school", Primitive.uint32)
 
     async def previous_login_time(self) -> int:
-        return await self.read_value_from_offset(0x80, Primitive.uint32)
+        return await self.read_value_from_member("m_previousLoginTime", Primitive.uint32)
 
     async def zone_path(self) -> str:
-        return await self.read_string_from_offset(0x88)
+        return await self.read_string_from_offset(self._member_offset("m_zonePath"))
 
     async def flags(self) -> int:
-        return await self.read_value_from_offset(0xA8, Primitive.uint32)
+        return await self.read_value_from_member("m_flags", Primitive.uint32)
 
     async def is_owner(self) -> bool:
         return (await self.flags() & 1) != 0
 
     async def provisional_time(self) -> int:
-        return await self.read_value_from_offset(0xAC, Primitive.uint32)
+        return await self.read_value_from_member("m_provisionalTime", Primitive.uint32)
 
     async def permissions(self) -> int:
-        return await self.read_value_from_offset(0xB0, Primitive.uint32)
+        return await self.read_value_from_member("m_permissions", Primitive.uint32)
 
     async def account_gid(self) -> int:
-        return await self.read_value_from_offset(0xB8, Primitive.uint64)
+        return await self.read_value_from_member("m_accountGID", Primitive.uint64)
 
 
 class DynamicAdventurePartyEntryInfo(DynamicMemoryObject, AdventurePartyEntryInfo):

@@ -17,7 +17,7 @@ from wizwalker.memory import ObjectType, Window, WindowFlags
 from wizwalker.combat import CombatMember
 from loguru import logger
 
-from src.dance_game_hook import attempt_deactivate_dance_hook
+#from src.dance_game_hook import attempt_deactivate_dance_hook
 from src.paths import *
 from src.sprinty_client import SprintyClient
 import typing
@@ -1257,7 +1257,7 @@ async def try_task_coro(coro: Coroutine, clients: List[Client], deactive_mousele
         except asyncio.CancelledError:
             for p in clients:
                 p.feeding_pet_status = False
-            await asyncio.gather(*[attempt_deactivate_dance_hook(p) for p in clients])
+            await asyncio.gather(*[p.hook_handler.attempt_deactivate_dance_hook() for p in clients])
             return
 
         except (wizwalker.errors.MemoryInvalidated, wizwalker.errors.ExceptionalTimeout):
@@ -1266,6 +1266,10 @@ async def try_task_coro(coro: Coroutine, clients: List[Client], deactive_mousele
                 await asyncio.sleep(1)
             else:
                 logger.error(f'Task {task_coro} exceeded max retries ({max_retries}), giving up.')
+
+        except Exception:
+            logger.exception("Background task {} failed", task_coro.__name__)
+            raise
 
 
 def index_with_str(input_str, desired_str: str) -> int:
@@ -1436,6 +1440,13 @@ def override_wiz_install_using_handle(max_size = 100):
     """
     This function allows you to automatically override your wiz install location, provided that wizard101 is open.
     """
+    import sys, os
+    if sys.platform != "win32":
+        from src.game_install import find_game_install, configure_game_install
+        install_location = find_game_install()
+        if install_location:
+            override_wiz_install_location(str(configure_game_install(install_location)))
+        return
     path = ctypes.create_unicode_buffer(max_size)
     pid = get_pid_from_handle(get_all_wizard_handles()[0])
     handle = kernel32.OpenProcess(0x410, 0, pid) # PROCESS_QUERY_INFORMATION and PROCESS_VM_READ

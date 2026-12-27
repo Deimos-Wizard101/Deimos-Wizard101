@@ -8,11 +8,14 @@ Flow (frozen builds only):
   1. ``get_latest_release`` queries the GitHub Releases API.
   2. ``is_newer`` compares it against the running version (semver-aware,
      including pre-release ordering).
-  3. ``download_update`` streams the new ``Deimos.exe`` into ``%APPDATA%`` and
-     verifies its SHA256.
+  3. ``download_update`` streams the new ``Deimos.exe`` (or AppImage) to disk
+     and verifies its SHA256.
   4. ``apply_and_relaunch`` extracts the embedded ``deimos-updater.exe`` helper
      and spawns it detached; the helper waits for us to exit, swaps the exe and
-     relaunches it.
+     relaunches it. An AppImage needs no helper: Linux allows replacing a file
+     that is in use.
+
+macOS updates through Sparkle instead, see :mod:`src.macos_sparkle`.
 
 Every step degrades gracefully: network failures, missing assets or a missing
 helper binary return ``None``/``False`` rather than raising into startup.
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -30,6 +34,8 @@ from typing import Callable, Optional
 
 import requests
 from loguru import logger
+
+from src import app_dirs
 
 # Windows process-creation flags (see CreateProcess docs). Defined locally so
 # the module imports cleanly on non-Windows dev machines.
@@ -43,8 +49,8 @@ _UPDATER_BINARY_NAME = "deimos-updater.exe"
 @dataclass
 class ReleaseInfo:
     version: str  # version number without leading 'v', e.g. "3.14.0"
-    exe_url: Optional[str]  # direct download URL for Deimos.exe
-    sha256: Optional[str]  # expected SHA256 of Deimos.exe (lowercase hex) or None
+    exe_url: Optional[str]  # direct download URL for this platform's build
+    sha256: Optional[str]  # its expected SHA256 (lowercase hex) or None
     notes_url: str  # human-facing release page
     prerelease: bool
 
@@ -54,10 +60,21 @@ def is_frozen() -> bool:
     return getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
 
 
+def running_appimage() -> Optional[Path]:
+    """The AppImage file we were started from, if any."""
+    path = os.environ.get("APPIMAGE")
+    return Path(path) if sys.platform == "linux" and path else None
+
+
+def _is_our_build(asset_name: str) -> bool:
+    if sys.platform == "linux":
+        return running_appimage() is not None and asset_name.endswith("-x86_64.AppImage")
+    return asset_name == "Deimos.exe"
+
+
 def update_dir() -> Path:
     """Writable scratch directory for downloads / the helper / its log."""
-    appdata = os.environ.get("APPDATA", "")
-    d = Path(appdata) / "Deimos" / "update" if appdata else Path(os.getcwd()) / "update"
+    d = app_dirs.data_dir() / "update"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -178,14 +195,10 @@ def get_latest_release(
     if not tag:
         return None
 
-    exe_url = None
-    sha_url = None
-    for asset in data.get("assets", []):
-        name = asset.get("name", "")
-        if name == "Deimos.exe":
-            exe_url = asset.get("browser_download_url")
-        elif name in ("Deimos.exe.sha256", "Deimos.sha256"):
-            sha_url = asset.get("browser_download_url")
+    assets = {a.get("name", ""): a.get("browser_download_url") for a in data.get("assets", [])}
+    build = next((name for name in assets if _is_our_build(name)), None)
+    exe_url = assets.get(build)
+    sha_url = assets.get(f"{build}.sha256")
 
     sha256 = None
     if sha_url:
@@ -223,7 +236,9 @@ def download_update(
     ``progress_cb`` receives an integer percentage (0-100) when the content
     length is known. Returns the downloaded path, or ``None`` on failure.
     """
-    dest = update_dir() / "Deimos.new.exe"
+    appimage = running_appimage()
+    # Next to the running AppImage, so it can be renamed over it.
+    dest = appimage.with_name(f".{appimage.name}.new") if appimage else update_dir() / "Deimos.new.exe"
     hasher = hashlib.sha256()
     try:
         with requests.get(url, stream=True, timeout=timeout) as r:
@@ -331,6 +346,46 @@ def _bootloader_parent_pid() -> Optional[int]:
     return ppid if ours is not None and ours == theirs else None
 
 
+def _replace_appimage(new: Path, target: Path, relaunch: bool) -> bool:
+    try:
+        new.chmod(0o755)
+        os.replace(new, target)
+    except OSError as e:
+        logger.error(f"Could not replace {target}: {e}")
+        return False
+    if not relaunch:
+        return True
+
+    # Without what the AppImage and PyInstaller set up for this process, or the
+    # new version would load libraries out of the old one.
+    mount = os.environ.get("APPDIR")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI", "_MEI"))}
+    for name in ("APPIMAGE", "APPDIR", "ARGV0", "OWD"):
+        env.pop(name, None)
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    if original:
+        env["LD_LIBRARY_PATH"] = original
+    if mount and "PATH" in env:
+        env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if not p.startswith(mount))
+
+    wait = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.2; done; exec {shlex.quote(str(target))}"
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", wait],
+            env=env,
+            cwd=str(Path.home()),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as e:
+        # Already installed, it just has to be started by hand.
+        logger.error(f"Updated, but could not restart: {e}")
+    return True
+
+
 def apply_and_relaunch(new_exe: Path, *, relaunch: bool = True) -> bool:
     """Spawn the detached helper to swap ``new_exe`` over the running exe.
 
@@ -338,6 +393,10 @@ def apply_and_relaunch(new_exe: Path, *, relaunch: bool = True) -> bool:
     side effects) when the helper isn't available, so the caller can fall back
     to telling the user to update manually.
     """
+    appimage = running_appimage()
+    if appimage is not None:
+        return _replace_appimage(new_exe, appimage, relaunch)
+
     src = _updater_source_path()
     if src is None:
         logger.error(

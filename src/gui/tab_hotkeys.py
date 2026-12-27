@@ -69,6 +69,9 @@ def build_hotkeys_tab(ctx):
         (tl('cat_toggles'), [
             ("toggle_speed", tl('speedhack'), toggle_callback(send_queue, GUIKeys.toggle_speedhack), True, tl('speedhack'), _toggle_icons['gauge']),
             ("toggle_combat", tl('combat_toggle'), toggle_callback(send_queue, GUIKeys.toggle_combat), True, tl('combat_toggle'), _toggle_icons['combat']),
+            ("toggle_combat_speedup", tl('combat_speedup'), toggle_callback(send_queue, GUIKeys.toggle_combat_speedup), True, 'Speedup', _toggle_icons['combat']),
+            ("toggle_auto_chest", tl('auto_chest'), toggle_callback(send_queue, GUIKeys.toggle_auto_chest), True, 'Chest', _toggle_icons['combat']),
+            ("toggle_auto_wisps", tl('auto_wisps'), toggle_callback(send_queue, GUIKeys.toggle_auto_wisps), True, 'Wisps', _toggle_icons['combat']),
             ("toggle_dialogue", tl('dialogue'), toggle_callback(send_queue, GUIKeys.toggle_dialogue), True, tl('dialogue'), _toggle_icons['speech']),
             ("toggle_dialogue_side_quests", tl('dialogue_side_quests'), dialogue_side_quests_callback, True, 'SideQuestAccept', _toggle_icons['speech']),
             ("toggle_sigil", tl('sigil'), toggle_callback(send_queue, GUIKeys.toggle_sigil), True, tl('sigil'), _toggle_icons['bot']),
@@ -266,9 +269,11 @@ def build_hotkeys_tab(ctx):
     _multi_client_widgets = []
     _multi_client_cat_name = tl('cat_multi_client')
 
+    _category_rows = []  # (header, action ids)
     for cat_name, actions in _hk_categories:
         cat_label = QLabel(f"<b>{cat_name}</b>")
         hk_scroll_layout.addWidget(cat_label)
+        _category_rows.append((cat_label, [action[0] for action in actions]))
         if cat_name == _multi_client_cat_name:
             _multi_client_widgets.append(cat_label)
 
@@ -282,6 +287,20 @@ def build_hotkeys_tab(ctx):
             hk_scroll_layout.addWidget(row_widget)
             if cat_name == _multi_client_cat_name:
                 _multi_client_widgets.append(row_widget)
+
+    def _show_game_rows():
+        for header, action_ids in _category_rows:
+            shown = [ctx.action_available(aid) for aid in action_ids]
+            for aid, visible in zip(action_ids, shown):
+                registry.row_widgets[aid].setVisible(visible)
+            header.setVisible(any(shown))
+        bindings = settings.get_hotkeys() if settings else {}
+        shown = [bool(bindings.get(aid)) and ctx.action_available(aid) for aid in _dynamic_row_widgets]
+        for row_widget, visible in zip(_dynamic_row_widgets.values(), shown):
+            row_widget.setVisible(visible)
+        if _dynamic_header_label[0] is not None:
+            _dynamic_header_label[0].setVisible(any(shown))
+    ctx.on_game_change.append(_show_game_rows)
 
     def _update_multi_client_state(client_count):
         enabled = client_count > 1
@@ -311,8 +330,6 @@ def build_hotkeys_tab(ctx):
                     lbl.setText(_format_binding(binding.get("key"), binding.get("modifiers")))
                 else:
                     lbl.setText(tl('unbound'))
-                if aid in registry.row_widgets:
-                    registry.row_widgets[aid].setVisible(True)
                 if aid not in hotkeys:
                     send_queue.put(GUICommand(GUICommandType.RebindHotkey, (aid, None, None)))
             for aid, binding in hotkeys.items():
@@ -320,6 +337,7 @@ def build_hotkeys_tab(ctx):
                     send_queue.put(GUICommand(GUICommandType.RebindHotkey, (aid, binding["key"], binding.get("modifiers", []))))
                 else:
                     send_queue.put(GUICommand(GUICommandType.RebindHotkey, (aid, None, None)))
+            _show_game_rows()
 
     hk_manager_layout.addWidget(registry.styled_btn(tl('reset_defaults'), _reset_hotkeys))
     hotkeys_layout.addWidget(hk_manager)

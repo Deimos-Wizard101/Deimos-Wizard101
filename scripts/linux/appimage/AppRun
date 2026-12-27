@@ -1,0 +1,19 @@
+#!/bin/bash
+# AppImage entrypoint. AppImages are not sandboxed, which is why Deimos can ship
+# as one: it reads the game client's /proc/<pid>/mem and the client runs on the
+# host under Steam/Proton. (Flatpak cannot — see README.md in this directory.)
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Qt MUST be on xcb, not native Wayland. The highlight overlay positions itself
+# with X11BypassWindowManagerHint (override-redirect), which does nothing to a
+# Wayland surface, so the overlay would be misplaced or invisible. This is what
+# makes the Hyprland-verified behaviour carry to GNOME/KDE/XFCE/i3.
+# Override by exporting QT_QPA_PLATFORM yourself.
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+
+# Bundled xdotool: window geometry and focus shell out to it, so it can't be
+# assumed present on the host. Host PATH still wins if it has its own.
+export PATH="$PATH:$HERE/usr/bin/helpers"
+
+exec "$HERE/usr/bin/Deimos" "$@"

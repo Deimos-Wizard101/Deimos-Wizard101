@@ -5,7 +5,7 @@ use wizpatch::{patch, Country, Game, Mode, PatchOptions, Platform, WizPatchError
 
 fn usage() {
     eprintln!(
-        "wizpatch — Wizard101 patcher\n\
+        "wizpatch — Wizard101 and Pirate101 patcher\n\
          \n\
          Usage: wizpatch <command> [globs...] [options]\n\
          \n\
@@ -32,9 +32,14 @@ fn usage() {
          \n\
            --path <DIR>             Game install directory\n\
                                     (auto-detected on macOS/Windows; required on Linux)\n\
+           --game <wizard101|pirate101>\n\
+                                    Which game to patch (default: wizard101)\n\
            --platform <p>           windows|mac|steam\n\
                                     (default: mac on macOS, windows elsewhere)\n\
            --country <us|eu>        Patch server region (default: us)\n\
+           --url <BASE>             Patch from this base URL instead of\n\
+                                    KingsIsle's servers, e.g. a private\n\
+                                    server. Expects <BASE>/LatestFileList.bin\n\
            --revision <STR>         Pin a specific revision\n\
                                     (e.g. V_r800683.Wizard_1_610)\n\
            --no-download-missing    Patch only files already present locally\n\
@@ -98,8 +103,10 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
     i += 1;
 
     let mut download_missing = true;
+    let mut game = Game::Wizard101;
     let mut country = Country::Us;
     let mut revision: Option<String> = None;
+    let mut base_url: Option<String> = None;
     let mut game_path: Option<PathBuf> = None;
     let mut platform: Option<Platform> = None;
     let mut jobs: usize = 8;
@@ -111,6 +118,16 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
         match args[i].as_str() {
             "--download-missing" => download_missing = true,
             "--no-download-missing" => download_missing = false,
+            "--game" => {
+                i += 1;
+                game = match args.get(i).map(String::as_str) {
+                    Some("wizard101") => Game::Wizard101,
+                    Some("pirate101") => Game::Pirate101,
+                    other => {
+                        return Err(WizPatchError::Protocol(format!("unknown game: {other:?}")));
+                    }
+                };
+            }
             "--country" => {
                 i += 1;
                 country = match args.get(i).map(String::as_str) {
@@ -143,6 +160,14 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
                         .ok_or_else(|| {
                             WizPatchError::Protocol("--revision needs a value".into())
                         })?
+                        .clone(),
+                );
+            }
+            "--url" => {
+                i += 1;
+                base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| WizPatchError::Protocol("--url needs a value".into()))?
                         .clone(),
                 );
             }
@@ -201,7 +226,8 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
     // somewhere to write. Auto-detect as before.
     let game_path = match game_path {
         Some(p) => p,
-        None => match default_game_path(platform) {
+        // Only Wizard101 installs are auto-detected.
+        None => match default_game_path(platform).filter(|_| game == Game::Wizard101) {
             Some(p) => {
                 println!("Auto-detected install: {}", p.display());
                 p
@@ -209,7 +235,7 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
             None if mode == Mode::Search => PathBuf::new(),
             None => {
                 eprintln!(
-                    "Error: could not auto-detect a Wizard101 install on this OS — pass --path <DIR>."
+                    "Error: could not auto-detect the game install — pass --path <DIR>."
                 );
                 process::exit(1);
             }
@@ -217,10 +243,11 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
     };
 
     let opts = PatchOptions {
-        game: Game::Wizard101,
+        game,
         platform,
         country,
         revision,
+        base_url,
         mode,
         globs,
         download_missing,

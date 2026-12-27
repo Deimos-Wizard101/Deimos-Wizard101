@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QLabel
 
 from PyQt6.QtCore import Qt
 
+from src import game_mode
 from src.gui.commands import GUICommand, GUICommandType, GUIKeys
 from src.gui.helpers import centered_label, repo_icon_btn, copy_callback
 
@@ -35,7 +36,7 @@ def build_camera_tab(ctx):
     }
 
     # (placeholder, tag, icon, default_value)
-    # default_value=None means no reset button, 'gid' is special-cased
+    # default_value=None means no reset button, 'gid' is special-cased; a dict has one per game
     _cam_fields = [
         ('X',                    'CamXInput',         _cam_icons['axis'],   None),
         ('Y',                    'CamYInput',         _cam_icons['axis'],   None),
@@ -46,8 +47,8 @@ def build_camera_tab(ctx):
         (ctx.tl('entity'),       'CamEntityInput',    _cam_icons['person'], 'Player Object'),
         ('GID',                  'CamEntityGIDInput', _cam_icons['gid'],    'gid'),
         (ctx.tl('distance'),     'CamDistanceInput',  _cam_icons['dist'],   '300'),
-        (ctx.tl('dist_min'),     'CamMinInput',       _cam_icons['focus'],  '150'),
-        (ctx.tl('dist_max'),     'CamMaxInput',       _cam_icons['full'],   '450'),
+        (ctx.tl('dist_min'),     'CamMinInput',       _cam_icons['focus'],  {game_mode.WIZARD: '150', game_mode.PIRATE: '175'}),
+        (ctx.tl('dist_max'),     'CamMaxInput',       _cam_icons['full'],   {game_mode.WIZARD: '450', game_mode.PIRATE: '425'}),
     ]
 
     # --- Left panel: Camera fields + Update ---
@@ -96,6 +97,10 @@ def build_camera_tab(ctx):
             if default == 'gid':
                 reset_btn.setToolTip(ctx.tl('fetch_player_gid'))
                 reset_btn.clicked.connect(lambda checked: ctx.send_queue.put(GUICommand(GUICommandType.PopulatePlayerGID)))
+            elif isinstance(default, dict):
+                reset_btn.clicked.connect(lambda checked, i=inp, d=default: i.setText(d[ctx.game]))
+                ctx.on_game_change.append(lambda b=reset_btn, d=default: b.setToolTip(
+                    ctx.tl('reset_to_default').format(d[ctx.game])))
             else:
                 reset_btn.setToolTip(ctx.tl('reset_to_default').format(default))
                 reset_btn.clicked.connect(lambda checked, i=inp, d=default: i.setText(d))
