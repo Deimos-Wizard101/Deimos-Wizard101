@@ -663,12 +663,13 @@ class PirateClient:
         return await self._run(self.quests.interaction_owners)
 
     async def is_shop_prompt(self, target) -> bool:
-        """Whether the interact key would only open a shop, by somebody who is not at ``target``."""
+        """Whether the interact key would only open a shop or a trainer's list, by somebody
+        who is not at ``target``."""
         owners = await self.prompt_owners()
         near = [e for e in await self.entities() if e.gid in owners]
 
         def _sells(entity):
-            return any("VendorBehavior" in name for behavior in entity._source.behaviors()
+            return any("VendorBehavior" in name or "TrainPlayerBehavior" in name for behavior in entity._source.behaviors()
                        for name in self.classes.of(behavior.address))
         return bool(near) and all([e.position.distance(target) > SHOP_ASIDE and await self._run(lambda: _sells(e))
                                    for e in near])
