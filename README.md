@@ -7,15 +7,22 @@
 
 ### macOS (Apple Silicon)
 
-From the checkout, run `nix run`. Nix builds the Python environment and the
-signed native host needed to hook the game.
+To run from source, install [Nix](https://nixos.org/download/) with flakes enabled
+and run this in the checkout:
 
-Without Nix, install Python 3.13, Rust/Cargo and the Xcode command line tools,
-then run `python3.13 scripts/macos/run.py`. This creates `.venv-macos`, builds
-the native extensions and starts Deimos. After updating the checkout, use
-`python3.13 scripts/macos/run.py --setup` to refresh dependencies. Once set up,
-`.venv-macos/bin/python3 Deimos.py` also works; it enters the signed host
-automatically.
+```sh
+nix run
+```
+
+To build `Deimos.app`:
+
+```sh
+nix develop .#macos-bundle --command python3 scripts/macos/build_app.py \
+  --public-key "$(openssl rand -base64 32)"
+```
+
+The app ends up in `scripts/macos/target/dist`. The key is a throwaway one, so an app
+you build yourself does not update itself.
 
 Wizard101 bundles in `/Applications` or `~/Applications` and their bottles in
 Application Support are detected automatically. A custom location can be selected
