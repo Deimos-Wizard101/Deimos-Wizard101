@@ -157,6 +157,7 @@ class WorldTests(unittest.TestCase):
         self.client = pc = object.__new__(PirateClient)
         pc.memory, pc.classes = m, ClassNames(m)
         pc._player_object = lambda: ClientObject(m, self.player)
+        pc._live_movement_behavior = lambda: 0x2000
 
     def test_lists_and_finds_entities(self):
         entities = {e.gid: e for e in run(self.client.entities())}

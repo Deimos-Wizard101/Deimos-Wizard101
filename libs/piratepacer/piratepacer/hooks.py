@@ -8,6 +8,7 @@ operand moved between revisions the hook reads it from the matched bytes
 instead of hardcoding it.
 """
 import struct
+import time
 
 from .memory import PirateMemoryError
 
@@ -26,6 +27,7 @@ class HookSpec:
     site_offset = 0        # from the match start to the first displaced byte
     replaced_len = 5       # whole instructions >= 5 bytes
     register = "esi"
+    slot_size = 4
 
     def __init__(self):
         self.match = None
@@ -96,8 +98,8 @@ class HookSpec:
     def install(self, memory):
         if self.site is None:
             self.locate(memory)
-        self.slot = memory.allocate(4)
-        memory.write_u32(self.slot, 0)
+        self.slot = memory.allocate(self.slot_size)
+        memory.write_bytes(self.slot, bytes(self.slot_size))
         self.handle = memory.install_hook(self.site, self.shellcode(), self.replaced_len)
 
     def remove(self, memory):
@@ -125,6 +127,26 @@ class PlayerHook(HookSpec):
     site_offset = 3      # push edi
     replaced_len = 6     # push edi (1) + mov edi,[esi+disp8] (3) + test edi,edi (2)
     register = "esi"
+    slot_size = 8        # the MovementBehavior, then a count of its ticks
+    TICK_TIMEOUT = 0.5
+
+    def shellcode(self) -> bytes:
+        # The displaced `test` sets the flags again after this inc.
+        return super().shellcode() + b"\xff\x05" + struct.pack("<I", self.slot + 4)
+
+    def live_value(self, memory) -> int:
+        """The MovementBehavior the game is ticking right now. The captured pointer
+        outlives a zone change but the object does not, and writing to it then
+        corrupts whatever the game has put there."""
+        if not self.slot:
+            return 0
+        before = memory.read_u32(self.slot + 4)
+        deadline = time.monotonic() + self.TICK_TIMEOUT
+        while memory.read_u32(self.slot + 4) == before:
+            if time.monotonic() >= deadline:
+                return 0
+            time.sleep(0.002)
+        return self.value(memory)
 
     def on_located(self):
         self.player_offset = self.matched[6]   # disp8 of `mov edi,[esi+XX]`
