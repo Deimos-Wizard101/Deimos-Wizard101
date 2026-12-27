@@ -6,6 +6,7 @@ broadsides. The arrow points at the next zone's door while the goal is elsewhere
 so travelling needs no handling of its own. Fights on the board are left to auto
 combat.
 """
+import math
 import re
 import time
 
@@ -35,6 +36,7 @@ CLOSING = 1.5          # for a conversation to end
 PRESSES = 4            # on one prompt before coming at it again
 STEP_BACK = 1.0        # for the server to see the player away from an enemy or a prompt
 HUNT_EVERY = 5.0       # for one enemy to take notice before trying the next
+APART = 250.0          # from who to talk to, on the side where nobody else is; within REACH
 ASIDE = 300.0          # when there is nowhere to step back to
 SHIP_ASIDE = 12000.0   # out of reach at sea, and near enough for the enemy to stay loaded
 SHIP_BACK = 60000.0    # a stormgate only answers to a ship entering its area, over 30000 wide
@@ -106,6 +108,7 @@ class PirateQuester:
         self._steps = 0
         self._adrift = 0  # looks around a dock without the ship at it
         self._presses = 0    # on the prompt here, without anything coming of it
+        self._beside = False  # already stepped away from others who answer the same key
         self._from = None    # where the last trip started
         self._entry = None   # where the player came into the zone
         self._landings = 0
@@ -425,6 +428,7 @@ class PirateQuester:
             if self._target is not None and target.distance(self._target) > NEW_TARGET:
                 self._progress(now)
             self._target, self._arrived, self._acted, self._presses = target, now, 0.0, 0
+            self._beside = False
             here = await client.body_position()
             if here.distance(target) > ARRIVED:
                 self._from = here
@@ -456,11 +460,18 @@ class PirateQuester:
                 self._acted, self._landings, self._presses = now, 0, 0
             elif now - self._acted >= INTERACT_EVERY:
                 self._acted, self._landings = now, 0
+                if not (sailing or self._beside):
+                    spot = await self._apart_from_others(target)
+                    if spot is not None:
+                        logger.debug(f"Client {client.title} - Questing: somebody else is in reach too, stepping aside.")
+                        self._beside, self._acted = True, now - INTERACT_EVERY + LANDING
+                        await client.teleport(spot)
+                        return
                 self._presses += 1
                 if self._presses > PRESSES:
                     # The server may still have the player where this trip started.
                     logger.debug(f"Client {client.title} - Questing: nothing happens here, coming back to it.")
-                    self._target, self._quiet_until = None, now + STEP_BACK
+                    self._target, self._beside, self._quiet_until = None, False, now + STEP_BACK
                     await client.teleport(self._away(target, sailing))
                 else:
                     self._using = await self._used_at(target) or self._using
@@ -503,6 +514,23 @@ class PirateQuester:
                 logger.debug(f"Client {client.title} - Questing: nothing to do here yet, coming back to it.")
                 self._target, self._landings, self._quiet_until = None, 0, now + STEP_BACK
                 await client.teleport(self._entry if self._entry.distance(target) > REACH else self._away(target))
+
+    async def _apart_from_others(self, target):
+        """Where only what is at the target answers the interact key, or None if nothing
+        else does. The game decides who gets it, and that can be the other one every time."""
+        owners = await self.client.prompt_owners()
+        if len(owners) < 2:
+            return None
+        inside = [e.position for e in await self.client.entities() if e.gid in owners]
+        others = [p for p in inside if p.distance(target) > ARRIVED]
+        if not others or len(others) == len(inside):
+            return None
+        other = min(others, key=target.distance)
+        x, y = target.x - other.x, target.y - other.y
+        length = math.hypot(x, y)
+        if not length:
+            return None
+        return XYZ(target.x + x / length * APART, target.y + y / length * APART, target.z)
 
     async def _used_at(self, target):
         """The kind of thing the prompt at the target is for."""
