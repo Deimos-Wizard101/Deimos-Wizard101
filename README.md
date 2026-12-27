@@ -17,6 +17,7 @@ nix run
 To build `Deimos.app`:
 
 ```sh
+nix shell nixpkgs#cargo nixpkgs#rustc --command cargo build --release --manifest-path libs/wizpatch/Cargo.toml
 nix develop .#macos-bundle --command python3 scripts/macos/build_app.py \
   --public-key "$(openssl rand -base64 32)"
 ```
