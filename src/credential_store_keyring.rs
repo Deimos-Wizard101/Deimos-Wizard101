@@ -89,7 +89,7 @@ pub fn list_credential_nicknames() -> Result<Vec<String>, VaultError> {
 
 pub fn has_credential(nickname: &str) -> bool {
     match entry(nickname) {
-        Ok(e) => e.get_password().is_ok(),
+        Ok(e) => !matches!(e.get_password(), Err(KeyringError::NoEntry)),
         Err(_) => false,
     }
 }
