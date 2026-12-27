@@ -87,9 +87,11 @@ pub fn list_credential_nicknames() -> Result<Vec<String>, VaultError> {
         .collect())
 }
 
+/// An entry that cannot be read right now, for instance because the user has not
+/// unlocked the keyring, still counts: the account is not gone.
 pub fn has_credential(nickname: &str) -> bool {
     match entry(nickname) {
-        Ok(e) => e.get_password().is_ok(),
+        Ok(e) => !matches!(e.get_password(), Err(KeyringError::NoEntry)),
         Err(_) => false,
     }
 }
