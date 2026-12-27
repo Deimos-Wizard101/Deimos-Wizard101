@@ -59,11 +59,11 @@
     "zhol-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1798264863,
-        "narHash": "sha256-jWsfZHGs+B1z1EGJ+6J5oycipvRND0rNXW6S7iy5c5A=",
+        "lastModified": 1798347968,
+        "narHash": "sha256-jCzHuZAvwPzptUeAzGrgOZbggmxBZXKtSl5/1AWPOy4=",
         "owner": "Slackaduts",
         "repo": "zhol",
-        "rev": "7704ef9872e76339b547a0395d70bdd8b8f78dd9",
+        "rev": "1414e3a7554827fedfc443cb2754cd725e486bd9",
         "type": "github"
       },
       "original": {
