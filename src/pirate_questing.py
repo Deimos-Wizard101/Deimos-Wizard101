@@ -124,6 +124,8 @@ class PirateQuester:
         self._silent = None       # target with one that showed no prompt
         self._homing = False
         self._at_sea = False      # the last fight was between ships
+        self._prey = None         # global ID of the quest's ship being fought, while it is still around
+        self._powers = None       # of the ship, as last logged
         self._sinkings = (None, 0)  # quest, times
 
     def _progress(self, now: float):
@@ -152,7 +154,7 @@ class PirateQuester:
         zone = await client.zone_name()
         if zone != self._zone:
             self._zone, self._target, self._entry, self._landings = zone, None, None, 0
-            self._from, self._healed = None, False
+            self._from, self._healed, self._prey = None, False, None
             self._using = self._silent = None
             self._skipped.clear()
             self._quiet_until = now + (CLEARING if VORTEX in self._left and VORTEX not in zone else SETTLE)
@@ -160,7 +162,7 @@ class PirateQuester:
             self._progress(now)
         if await client.in_combat():
             await self.tokens.tick(False)  # or its time to get back to the wheel runs out meanwhile
-            self._fight, self._at_sea = (now, zone), False
+            self._fight, self._at_sea, self._prey = (now, zone), False, None
             self._healing_until, self._healed = 0.0, False
             self._target, self._landings = None, 0
             self._quiet_until = now + SETTLE
@@ -188,7 +190,7 @@ class PirateQuester:
             return
         if self._goal is None or (goal.quest_id, goal.goal_id) != (self._goal.quest_id, self._goal.goal_id):
             logger.debug(f"Client {client.title} - Questing: {DESCRIPTIONS.get(goal.type, 'following the quest')}.")
-            self._target, self._landings, self._unknown_enemy = None, 0, False
+            self._target, self._landings, self._unknown_enemy, self._prey = None, 0, False, None
             self._progress(now)
             changed, self._goal = self._goal is not None, goal
             if changed:
@@ -231,11 +233,19 @@ class PirateQuester:
         wanted = self.enemy_names.template_ids(goal.enemy) if hunting else None
         enemies = await client.entities_of(wanted) if wanted else []
         if hunting and wanted is None:
-            enemies = await self._under_arrow()
+            enemies = await self._under_arrow(sailing)
         if hunting and wanted is None and not self._unknown_enemy:
             self._unknown_enemy = True
             logger.warning(f"Client {client.title} - Auto questing does not know which enemies this goal wants "
                            f"({goal.enemy or 'unnamed'}), so it only goes after those the arrow points at.")
+        if sailing and self._prey is not None and all(e.gid != self._prey for e in enemies):
+            # Ships move, and a hurt one that is left heals to full: stay with it until it
+            # is sunk, boarded or gone, even when the arrow or the enemy list lose it.
+            prey = next((e for e in await client.entities() if e.gid == self._prey), None)
+            if prey is None:
+                self._prey = None
+            else:
+                enemies = enemies + [prey]
         if sailing and await self._repair(enemies, now):
             return
         if enemies:
@@ -308,7 +318,9 @@ class PirateQuester:
     async def _repair(self, enemies, now: float) -> bool:
         """Wait for a damaged ship to repair itself, unless it is fighting one of these."""
         fight, vitals = await self.client.ship_fight(), await self.client.vitals()
-        target = next((e for e in enemies if fight is not None and fight.can_target and e.gid == fight.target), None)
+        target = next((e for e in enemies if e.gid == self._prey), None)
+        if target is None and fight is not None and fight.can_target:
+            target = next((e for e in enemies if e.gid == fight.target), None)
         # The game targets the next ship by itself once one is sunk.
         if target is not None and (vitals.ship_share > BOARD_BELOW or await self.client.hull_share(target) < 1):
             self._repaired_at = None
@@ -359,6 +371,11 @@ class PirateQuester:
                 self._targeted = now
                 await client.next_ship_target(fight)
             return False
+        self._prey = enemy.gid
+        if fight.powers != self._powers:
+            self._powers = fight.powers
+            logger.debug(f"Client {client.title} - Questing: the ship's powers are {fight.powers}, "
+                         f"ready: {fight.ready}.")
         if not fight.in_range:
             if now - self._chased >= CHASE_EVERY:
                 self._chased = now
@@ -378,6 +395,8 @@ class PirateQuester:
             if now - self._fired.get(power, -PRESS_AGAIN) >= PRESS_AGAIN:
                 if await client.use_ship_power(fight, power):
                     self._fired[power] = now
+                else:
+                    logger.debug(f"Client {client.title} - Questing: the client would not use ship power {power}.")
         if not fight.ready:
             await self.tokens.tick(True)
         self._progress(now)
@@ -582,11 +601,18 @@ class PirateQuester:
             return XYZ(target.x + SHIP_BACK, target.y, target.z)
         return self._from or XYZ(target.x + ASIDE, target.y, target.z)
 
-    async def _under_arrow(self) -> list:
-        """The enemies the arrow points at, for goals that call theirs by a name of their own."""
+    async def _under_arrow(self, sailing: bool) -> list:
+        """The enemies the arrow points at, for goals that call theirs by a name of their own.
+        At sea that is a ship, and the others of its class sail with it."""
         target = await self.client.quest_position()
-        return [e for e, template_id in await self.client.entities_with_templates()
-                if template_id in self.enemy_names.pulls and e.position.distance(target) <= ARRIVED]
+        around = [(e, t) for e, t in await self.client.entities_with_templates() if t in self.enemy_names.pulls]
+        if not sailing:
+            return [e for e, t in around if e.position.distance(target) <= ARRIVED]
+        ships = [(e, t) for e, t in around if self.enemy_names.pulls[t].is_ship]
+        pointed = min(ships, key=lambda ship: ship[0].position.distance(target), default=None)
+        if pointed is None or pointed[0].position.distance(target) > SHIP_REACH:
+            return []
+        return [e for e, t in ships if t == pointed[1]]
 
     async def _group_of(self, enemies) -> list:
         """The other enemies next to these. A group can start its fight at only some of them."""

@@ -725,6 +725,34 @@ class QuesterTests(unittest.TestCase):
         self.play(client, 4)
         self.assertEqual(client.log, [("teleport", 9000)])
 
+    def test_stays_with_a_hurt_ship_that_the_enemy_list_loses(self):
+        # Leaving a hurt ship heals it to full, so the fight would start over every time.
+        client = self.ship(ready=(2,))
+        client.hull, client.enemy_hull = 500, 0.6
+        client.lanes = [Windlane((XYZ(80000, 0, 0),), 6500.0)]
+        quester = self.play(client, 4)
+        self.assertIn(("power", 2), client.log)
+        client.things, client.mobs = list(client.mobs), []  # it sailed off from under the arrow
+        self.play(client, 10, quester, start=104)
+        self.assertNotIn(("teleport", 80000), client.log)
+        self.assertIn(("power", 2), client.log)
+        client.things = []  # sunk
+        self.play(client, 4, quester, start=114)
+        self.assertEqual(client.log[0], ("teleport", 80000))
+
+    def test_fights_the_ships_of_the_class_the_arrow_points_at(self):
+        # "Defeat Armada Fusilier" names "Armada Troops", which no ship or unit is called.
+        for arrow, fights in ((9500, True), (30000, False)):
+            client = self.ship(ready=(2,))
+            client.mobs, client.group = None, [Mob(7, 9000), Mob(8, 12000)]
+            client.arrow, client.hull, client.enemy_hull = XYZ(arrow, 0, 0), 500, 0.6
+            client.lanes = [Windlane((XYZ(80000, 0, 0),), 6500.0)]
+            quester = self.play(client, 0)
+            quester.enemy_names.pulls = {77: Pull(3000.0, True)}
+            self.play(client, 6, quester)
+            self.assertEqual(("power", 2) in client.log, fights, arrow)
+            self.assertEqual(("teleport", 80000) in client.log, not fights, arrow)
+
     def test_picks_an_enemy_ship(self):
         for changes in ({"target": 0}, {"can_target": False}):
             client = self.ship(**changes)

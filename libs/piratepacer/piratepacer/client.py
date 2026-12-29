@@ -26,6 +26,7 @@ from .message_box import MessageBox
 from .notices import Notices
 from .objects import ClassNames, ClientObject, Window
 from .ordering import InventoryBehavior, Ordering
+from .transition import TransitionSkip
 from .pace import NORMAL, ZonePace
 from .potions import Potions
 from .quests import QuestReader
@@ -163,6 +164,7 @@ class PirateClient:
         self.classes = ClassNames(self.memory)
         self.combat = CombatReader(self.memory, movies, self.classes)
         self.pace = ZonePace(self.memory)
+        self.transitions = TransitionSkip(self.memory)
         self.quests = QuestReader(self.memory)
         self.ships = ShipCombat(self.memory, movies, self.classes)
         self.deck = Deck(self.memory, self.classes)
@@ -222,6 +224,10 @@ class PirateClient:
             self._set_pace_sync(NORMAL)
         except Exception as e:
             logger.debug(f"Pirate101 zone speed not restored: {e}")
+        try:
+            self.transitions.disable()
+        except Exception as e:
+            logger.debug(f"Pirate101 transition screen not restored: {e}")
         for hook in list(self.hooks.values()):
             hook.remove(self.memory)
         self.hooks.clear()
@@ -553,6 +559,9 @@ class PirateClient:
         def _write():
             self.memory.write_f32(self._live_movement_behavior() + MB_SPEED, float(value))
         await self._run(_write)
+
+    async def skip_transitions(self, enabled: bool):
+        await self._run(self.transitions.enable if enabled else self.transitions.disable)
 
     def _set_pace_sync(self, speed: float):
         if "player" not in self.hooks:

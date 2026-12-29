@@ -62,7 +62,9 @@ from .hooks import (
     CalescentTrackerActiveHook,
     CalescentTrackerPositionHook,
     CameraWheelHook,
-    MemoryHook
+    MemoryHook,
+    WadOpenRetryCacheHook,
+    TransitionSkipHook,
 )
 from .memory_reader import MemoryReader, Primitive
 
@@ -550,6 +552,11 @@ class HookHandler(MemoryReader):
             "RootWindowHook",
             "RenderContextHook",
         }
+        if sys.platform == "linux":
+            # Under Wine every lookup of a missing WAD archive is a directory scan.
+            activators.append(
+                ("WadOpenRetryCacheHook", lambda: self.activate_wad_open_retry_cache_hook())
+            )
         if not self._supports_inline_hooks:
             hook_free = {"PlayerHook", "PlayerStatHook", "ClientHook"}
             activators = [entry for entry in activators if entry[0] not in hook_free]
@@ -1144,6 +1151,42 @@ class HookHandler(MemoryReader):
             raise HookNotActive("Drops toggle")
 
         return addr
+
+    async def activate_wad_open_retry_cache_hook(self):
+        if self._check_if_hook_active(WadOpenRetryCacheHook):
+            raise HookAlreadyActivated("Wad open retry cache")
+
+        hook = WadOpenRetryCacheHook(self)
+        await hook.hook()
+        self._active_hooks[WadOpenRetryCacheHook] = hook
+
+    async def deactivate_wad_open_retry_cache_hook(self):
+        if not self._check_if_hook_active(WadOpenRetryCacheHook):
+            raise HookNotActive("Wad open retry cache")
+
+        hook = self._active_hooks.pop(WadOpenRetryCacheHook)
+        await hook.unhook()
+
+    async def activate_transition_skip_hook(self):
+        if self._check_if_hook_active(TransitionSkipHook):
+            raise HookAlreadyActivated("Transition skip")
+
+        hook = TransitionSkipHook(self)
+        await hook.hook()
+        self._active_hooks[TransitionSkipHook] = hook
+        self._base_addrs["transition_loading_flag"] = hook.transition_loading_flag
+
+    async def deactivate_transition_skip_hook(self):
+        if not self._check_if_hook_active(TransitionSkipHook):
+            raise HookNotActive("Transition skip")
+
+        hook = self._active_hooks.pop(TransitionSkipHook)
+        await hook.unhook()
+        self._base_addrs.pop("transition_loading_flag", None)
+
+    def transition_loading_flag_address(self):
+        """Address of the loading flag kept by TransitionSkipHook, or None when inactive."""
+        return self._base_addrs.get("transition_loading_flag")
 
     async def activate_auto_puzzle_hook(
         self, *, wait_for_ready: bool = False, timeout: float = None

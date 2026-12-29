@@ -374,6 +374,7 @@ def show_settings_dialog(ctx):
 
     _add_checkbox(client_form, 'client_resizing', 'setting_client_resizing')
     _add_checkbox(client_form, 'chained_teleport', 'setting_chained_teleport')
+    _add_checkbox(client_form, 'faster_loading_screens', 'setting_faster_loading_screens')
 
     _add_group(client_group, client_form)
 

@@ -57,6 +57,7 @@ DEFAULT_SETTINGS = {
     "client_resizing": True,
     # Split long teleports into hops so the server accepts them. Off = single direct teleport.
     "chained_teleport": True,
+    "faster_loading_screens": True,
     # [launcher]
     "remember_chosen_clients": False,
     # Verify/patch game files (via the bundled wizpatch binary) before launching.

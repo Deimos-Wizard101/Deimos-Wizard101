@@ -1650,3 +1650,206 @@ class ChatSendHook(SimpleHook):
 
         bytecode = chat_block + buddy_block + original_cmp
         return bytecode
+
+
+# ---------------------------------------------------------------------------------------
+# Linux (Wine) hooks installed through zhol's managed code cave. These don't use the
+# autobot: zhol places the stub in the client's own section padding and reverts it on
+# unhook (or when the controlling process dies).
+# ---------------------------------------------------------------------------------------
+
+
+def _asm(prog) -> bytes:
+    """Two-pass assembler for the stubs below. Items are raw bytes, ("label", name) or
+    (jcc|jmp, name); every jump is emitted as a near (rel32) jump."""
+    size = {"jmp": 5}
+    enc = {"jb": b"\x0f\x82", "jne": b"\x0f\x85", "je": b"\x0f\x84", "jmp": b"\xe9"}
+    labels = {}
+    pos = 0
+    for x in prog:
+        if isinstance(x, tuple):
+            if x[0] == "label":
+                labels[x[1]] = pos
+            else:
+                pos += size.get(x[0], 6)
+        else:
+            pos += len(x)
+    out = b""
+    pos = 0
+    for x in prog:
+        if isinstance(x, tuple):
+            if x[0] == "label":
+                continue
+            n = size.get(x[0], 6)
+            out += enc[x[0]] + struct.pack("<i", labels[x[1]] - (pos + n))
+            pos += n
+        else:
+            out += x
+            pos += len(x)
+    return out
+
+
+WAD_RETRY_TABLE_SIZE = 0x90
+
+
+def build_wad_retry_stub(table: int, open_addr: int, back_addr: int) -> bytes:
+    """Negative cache for ResourceManager::GetWad's open-retry.
+
+    The client keeps WadFile objects for archives that don't exist (CSR.wad, the en-US
+    locale root) and re-runs WadFile::Open on every resource lookup; under Wine each
+    miss is a case-insensitive scan of the 3,700-entry Data/GameData directory, which
+    was most of a zone load. The stub replaces the `call WadFile::Open` (rcx = WadFile*,
+    edx = 0, caller tests al): a (this, last 8 bytes of the path string at this+8) key
+    seen failing less than 2^32 TSC cycles (~1 s) ago returns al = 0 without opening;
+    otherwise Open runs and a failure is recorded round-robin in the 4-entry table. The
+    expiry keeps archives that get downloaded on demand retried.
+    Table layout: 4 x {this, key, tsc, pad} then an index byte at +0x80.
+    """
+    q = lambda v: struct.pack("<Q", v)
+
+    def key(sfx):  # rcx = WadFile*  ->  r9 = last 8 bytes of its path; jb skip<sfx> if shorter than 8
+        return [
+            b"\x4c\x8b\x41\x18", b"\x49\x83\xf8\x08", ("jb", "skip" + sfx),          # r8 = size
+            b"\x48\x8b\x41\x20", b"\x48\x83\xf8\x10", ("jb", "inl" + sfx),           # capacity >= 16 -> heap buffer
+            b"\x48\x8b\x41\x08", ("jmp", "got" + sfx), ("label", "inl" + sfx),
+            b"\x48\x8d\x41\x08", ("label", "got" + sfx), b"\x4e\x8b\x4c\x00\xf8",   # r9 = [buf + size - 8]
+        ]
+
+    prog = key("1")
+    prog += [
+        b"\x49\xba" + q(table), b"\x45\x31\xdb", ("label", "loop"),                # r10 = table, r11 = entry offset
+        b"\x4b\x39\x0c\x1a", ("jne", "next"),                                      # entry.this == rcx ?
+        b"\x4f\x39\x4c\x1a\x08", ("jne", "next"),                                  # entry.key == r9 ?
+        b"\x4f\x8b\x44\x1a\x10", b"\x0f\x31", b"\x48\xc1\xe2\x20", b"\x48\x09\xd0",  # r8 = entry.tsc, rax = rdtsc
+        b"\x4c\x29\xc0", b"\x48\xc1\xe8\x20", ("je", "hit"),                        # (now - then) >> 32 == 0 -> fresh
+        ("label", "next"), b"\x41\x83\xc3\x20", b"\x41\x81\xfb\x80\x00\x00\x00", ("jb", "loop"),
+        ("label", "skip1"),
+        b"\x31\xd2", b"\x48\xb8" + q(open_addr), b"\xff\xd0",                      # edx = 0; call WadFile::Open
+        b"\x84\xc0", ("jne", "back"),                                              # opened -> leave al = 1
+        b"\x48\x8b\x0f",                                                           # rcx = this (rdi = GetWad's out-param)
+    ]
+    prog += key("2")
+    prog += [
+        b"\x49\xba" + q(table), b"\x45\x0f\xb6\x9a\x80\x00\x00\x00",               # r11d = index byte
+        b"\x41\x83\xe3\x03", b"\x41\x8d\x53\x01", b"\x41\x88\x92\x80\x00\x00\x00",  # index = (index & 3) + 1
+        b"\x41\xc1\xe3\x05",                                                       # r11d <<= 5
+        b"\x4b\x89\x0c\x1a", b"\x4f\x89\x4c\x1a\x08",                              # entry.this, entry.key
+        b"\x0f\x31", b"\x48\xc1\xe2\x20", b"\x48\x09\xd0", b"\x4b\x89\x44\x1a\x10",  # entry.tsc
+        ("label", "skip2"), ("label", "hit"), b"\x31\xc0",                         # al = 0: not open
+        ("label", "back"), b"\xff\x25\x00\x00\x00\x00" + q(back_addr),
+    ]
+    return _asm(prog)
+
+
+class ZholHook(MemoryHook):
+    """A hook written by zhol into the client's section padding (Linux).
+
+    Subclasses set `pattern` (+ `site_offset` into the match), `replaced_len` whole
+    instruction bytes at the site, whether zhol should re-run those bytes after the
+    stub (`relocate_original`), zero-filled data `exports`, and `bytecode()`.
+    """
+
+    pattern = None
+    module = "WizardGraphicalClient.exe"
+    site_offset = 0
+    replaced_len = 5
+    relocate_original = True
+    exports: tuple = ()
+
+    def __init__(self, hook_handler, hook_cache={}):
+        super().__init__(hook_handler, hook_cache)
+        self._handle = None
+
+    async def bytecode(self, site: int, original: bytes) -> bytes:
+        raise NotImplementedError()
+
+    async def hook(self):
+        self.jump_address = await self.pattern_scan(self.pattern, module=self.module) + self.site_offset
+        self.jump_original_bytecode = await self.read_bytes(self.jump_address, self.replaced_len)
+        for name, size in self.exports:
+            addr = await self.allocate(size)
+            self._allocated_addresses.append(addr)
+            await self.write_bytes(addr, b"\x00" * size)
+            setattr(self, name, addr)
+        code = await self.bytecode(self.jump_address, self.jump_original_bytecode)
+        self._handle = self.process.process_handle.install_hook(
+            self.jump_address, code, self.replaced_len, self.relocate_original
+        )
+        self.hook_address = self._handle.cave_addr
+        logger.debug(f"{type(self).__name__}: site {self.jump_address:#x} cave {self.hook_address:#x}")
+
+    async def unhook(self):
+        if self._handle is not None:
+            self._handle.unhook()
+            self._handle = None
+        for addr in self._allocated_addresses:
+            await self.free(addr)
+        self._allocated_addresses = []
+
+
+class WadOpenRetryCacheHook(ZholHook):
+    """See build_wad_retry_stub. Site: the `call WadFile::Open` in GetWad's retry tail."""
+
+    pattern = (
+        rb"\x48\x8B\x0F\x83\xB9\xC8\x00\x00\x00\x00\x75\x13\x33\xD2\xE8...."
+        rb"\x84\xC0\x75\x08\x48\x8B\x44\x24\x58\xC6\x00\x01"
+    )
+    site_offset = 14
+    replaced_len = 5
+    relocate_original = False  # the stub performs (or skips) the call itself and jumps back
+    exports = (("wad_retry_table", WAD_RETRY_TABLE_SIZE),)
+
+    async def bytecode(self, site, original):
+        if original[0] != 0xE8:
+            raise RuntimeError(f"WadOpenRetryCacheHook: expected a call at {site:#x}, got {original.hex()}")
+        open_addr = site + 5 + struct.unpack("<i", original[1:5])[0]
+        return build_wad_retry_stub(self.wad_retry_table, open_addr, site + 5)
+
+
+class TransitionSkipHook(ZholHook):
+    """Skip the zone-transition loading screen and keep a 'loading' flag instead.
+
+    Only the TransitionWindow creation inside WizardGraphicalClient::OnStartTransition is
+    skipped (the rest of the handler, and OnEndTransition, run as usual); the stub sets the
+    flag where the window would have been created and OnEndTransition's entry clears it.
+    `Client.is_loading` reads the flag because it can no longer find the window.
+    """
+
+    # OnStartTransition: ...call [guimgr->vtbl+0x48]; rcx = guimgr; call CreateTransitionWindow; mov dl,1 ...
+    pattern = (
+        rb"\x48\x8B\x0D....\x48\x8B\x01\xFF\x50\x48\x48\x8B\x0D....\xE8....\xB2\x01"
+        rb"\x48\x8B\x0D....\xE8....\x80\xBB\xD0\x2B\x02\x00\x00"
+    )
+    site_offset = 0x14  # the CreateTransitionWindow call
+    end_pattern = (
+        rb"\x48\x89\x5C\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7C\x24\x20\x55\x41\x56\x41\x57"
+        rb"\x48\x8D\xAC\x24\x10\xFF\xFF\xFF\x48\x81\xEC\xF0\x01\x00\x00\x48\x8B\x05....\x48\x33\xC4"
+        rb"\x48\x89\x85\xE0\x00\x00\x00\x48\x8B\xD9\xC7\x81\x70\x34\x02\x00\x00\x00\xA0\x40"
+    )
+    replaced_len = 5
+    relocate_original = False  # the displaced call is the one being skipped
+    exports = (("transition_loading_flag", 1),)
+
+    def __init__(self, hook_handler, hook_cache={}):
+        super().__init__(hook_handler, hook_cache)
+        self._end_handle = None
+
+    async def bytecode(self, site, original):
+        if original[0] != 0xE8:
+            raise RuntimeError(f"TransitionSkipHook: expected a call at {site:#x}, got {original.hex()}")
+        # mov rax, &flag ; mov byte [rax], 1 ; jmp back   (rax is dead at a call site)
+        return (b"\x48\xB8" + struct.pack("<Q", self.transition_loading_flag) + b"\xC6\x00\x01"
+                + b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", site + 5))
+
+    async def hook(self):
+        await super().hook()
+        end_site = await self.pattern_scan(self.end_pattern, module=self.module)
+        # push rax ; mov rax, &flag ; mov byte [rax], 0 ; pop rax  (+ zhol re-runs the displaced prologue)
+        code = b"\x50\x48\xB8" + struct.pack("<Q", self.transition_loading_flag) + b"\xC6\x00\x00\x58"
+        self._end_handle = self.process.process_handle.install_hook(end_site, code, 5, True)
+
+    async def unhook(self):
+        if self._end_handle is not None:
+            self._end_handle.unhook()
+            self._end_handle = None
+        await super().unhook()

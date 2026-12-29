@@ -182,6 +182,7 @@ use_team_up = False
 buy_potions = True
 client_resizing = True
 chained_teleport = True
+faster_loading_screens = True
 client_to_follow = None
 client_to_boost = None
 questing_friend_tp = False
@@ -216,6 +217,7 @@ auto_puzzle_status = _json_settings.get("auto_puzzle", auto_puzzle_status)
 buy_potions = _json_settings.get("buy_potions", buy_potions)
 client_resizing = _json_settings.get("client_resizing", client_resizing)
 chained_teleport = _json_settings.get("chained_teleport", chained_teleport)
+faster_loading_screens = _json_settings.get("faster_loading_screens", faster_loading_screens)
 # Mirrors wizwalker Client._teleport_distance default; 0 disables hop splitting entirely.
 CHAINED_TELEPORT_DISTANCE = 2000
 client_resizing_manager = ClientResizingManager()
@@ -2490,11 +2492,27 @@ async def main():
         except Exception as e:
             logger.debug(f"Failed to apply auto puzzle setting: {e}")
 
+    async def _apply_faster_loading_screens(client):
+        if sys.platform != "linux":
+            return
+        try:
+            if isinstance(client, PirateClient):
+                await client.skip_transitions(faster_loading_screens)
+            elif faster_loading_screens:
+                await client.hook_handler.activate_transition_skip_hook()
+            else:
+                await client.hook_handler.deactivate_transition_skip_hook()
+        except (wizwalker.errors.HookAlreadyActivated, wizwalker.errors.HookNotActive):
+            pass
+        except Exception as e:
+            logger.debug(f"Failed to apply faster loading screens setting: {e}")
+
     async def _init_client_attrs(client):
         """Initialize all per-client attributes. Called once per client after hooking."""
         client_speeds[client.process_id] = await client.client_object.speed_multiplier()
         await _apply_chained_teleport(client)
         await _apply_auto_puzzle(client)
+        await _apply_faster_loading_screens(client)
         client.combat_status = False
         client.questing_status = False
         client.sigil_status = False
@@ -2617,6 +2635,7 @@ async def main():
 
     async def _finish_pirate_hook(nc):
         await nc.activate_hooks()
+        await _apply_faster_loading_screens(nc)
         await _match_pirate_account(nc)
         pirate_playstyle.assign(pirate_playstyle_text, [nc])
         try:
@@ -2943,6 +2962,7 @@ async def main():
         global highlight_task
         global entity_stream_task
         global client_resizing  # assigned in the settings-update handler below; read at line ~2299
+        global faster_loading_screens
         enemy_stats = []
         current_pos = None
         current_rotation = None
@@ -4904,6 +4924,10 @@ async def main():
                                         auto_install_updates = value
                                     case "client_resizing":
                                         client_resizing = value
+                                    case "faster_loading_screens":
+                                        faster_loading_screens = value
+                                        for c in list(walker.clients) + [pc for pc in pirate_clients if pc.hooked]:
+                                            await _apply_faster_loading_screens(c)
                                     case "chained_teleport":
                                         chained_teleport = value
                                         for c in walker.clients:

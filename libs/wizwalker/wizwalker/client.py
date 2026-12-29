@@ -363,6 +363,16 @@ class Client:
         If the client is currently in a loading screen
         (does not apply to character load in)
         """
+        flag = self.hook_handler.transition_loading_flag_address()
+        if flag is not None:
+            # TransitionSkipHook suppresses the TransitionWindow and tracks loading itself
+            if await self.hook_handler.read_typed(flag, Primitive.bool):
+                return True
+            try:
+                await self.root_window.get_child_by_name("PageFlip")
+            except ValueError:
+                return False
+            return True
         view = await self.get_world_view_window()
         try:
             # if this window exists we are loading
