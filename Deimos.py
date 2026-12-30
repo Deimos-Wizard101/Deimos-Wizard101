@@ -816,8 +816,177 @@ async def main():
                 return c
         return None
 
-    def pirate_mode() -> bool:
-        return selected_game == game_mode.PIRATE
+    def pirate_mode(game=None) -> bool:
+        return (selected_game if game is None else game) == game_mode.PIRATE
+
+    def _mcp_clients(game):
+        if game == "pirate101":
+            return [c for c in pirate_clients if c.hooked]
+        return list(walker.clients)
+
+    def _mcp_notify(data):
+        gui_send_queue.put(deimosgui.GUICommand(deimosgui.GUICommandType.MCPUpdate, data))
+
+    def _cancel_bot_task():
+        global bot_task
+        if bot_task is not None and not bot_task.cancelled():
+            bot_task.cancel()
+            logger.debug("Bot Killed")
+        bot_task = None
+
+    def _replace_bot_task(coro):
+        global bot_task
+        _cancel_bot_task()
+        bot_task = asyncio.create_task(try_task_coro(coro, walker.clients, True))
+        task = bot_task
+
+        def _on_done(_t, _task=task):
+            if bot_task is None or bot_task is _task:
+                gui_send_queue.put(
+                    deimosgui.GUICommand(
+                        deimosgui.GUICommandType.UpdateWindow,
+                        ("BotStatus", "Disabled"),
+                    )
+                )
+
+        bot_task.add_done_callback(_on_done)
+        gui_send_queue.put(
+            deimosgui.GUICommand(
+                deimosgui.GUICommandType.UpdateWindow,
+                ("BotStatus", "Enabled"),
+            )
+        )
+        return bot_task
+
+    async def _mcp_control(name, game, client, args):
+        # Explicit-game only; never changes selected_game or foreground client.
+        def _running(task):
+            return task is not None and not task.done()
+
+        def _automation_status():
+            if pirate_mode(game):
+                return {
+                    "game": game,
+                    "combat": _running(pirate_tasks.get("combat")),
+                    "questing": _running(pirate_tasks.get("questing")),
+                    "dialogue": _running(pirate_tasks.get("dialogue")),
+                    "sigil": _running(pirate_tasks.get("sigil")),
+                    "speed": _running(pirate_tasks.get("speed")),
+                    "potions": _running(pirate_tasks.get("potions")),
+                    "bot": False,
+                }
+            return {
+                "game": game,
+                "combat": _running(combat_task),
+                "questing": _running(questing_task),
+                "dialogue": _running(dialogue_task),
+                "sigil": _running(sigil_task),
+                "speed": _running(speed_task),
+                "potions": bool(auto_potion_status),
+                "bot": _running(bot_task),
+            }
+
+        if name == "automation_status":
+            return _automation_status()
+        if name == "teleport" and client is not None:
+            await client.teleport(XYZ(args["x"], args["y"], args["z"]))
+            if "yaw" in args:
+                await (client if pirate_mode(game) else client.body).write_yaw(args["yaw"])
+            return {"ok": True}
+        if name in ("automation", "hotkey", "set_playstyle"):
+            if not _mcp_clients(game):
+                raise ValueError(f"No hooked clients for {game!r}")
+            if not pirate_mode(game) and freecam_status:
+                raise ValueError("Mutations are rejected while Wizard101 freecam is active")
+        if name == "automation":
+            toggles = {
+                "combat": lambda: toggle_combat_hotkey(False, game=game),
+                "questing": lambda: toggle_questing_hotkey(game=game),
+                "dialogue": lambda: toggle_dialogue_hotkey(game=game),
+                "sigil": lambda: toggle_sigil_hotkey(game=game),
+                "speed": lambda: toggle_speed_hotkey(game=game),
+                "potions": lambda: toggle_auto_potion_hotkey(game=game),
+            }
+            action, enabled = args["action"], bool(args["enabled"])
+            if _automation_status()[action] != enabled:
+                await toggles[action]()
+            return _automation_status()
+        if name == "hotkey":
+            if client is None:
+                raise ValueError("hotkey requires an explicit client")
+            action = args["action"]
+            if pirate_mode(game):
+                if action == "interact":
+                    await (client.interact() if await client.can_interact() else client.tap_key("X"))
+                elif action == "quest_teleport":
+                    await pirate_quest_teleport(client, mass=False)
+                elif action == "xyz_sync":
+                    await pirate_xyz_sync(client)
+                else:
+                    raise ValueError(f"Unknown pirate hotkey {action!r}")
+            else:
+                if action == "interact":
+                    await client.send_key(key=Keycode.X, seconds=0.1)
+                elif action == "quest_teleport":
+                    await navmap_teleport(client, [], mass_teleport=False, debug=True)
+                elif action == "xyz_sync":
+                    await xyz_sync(client, [c for c in _mcp_clients(game) if c is not client], turn_after=True, debug=True)
+                else:
+                    raise ValueError(f"Unknown wizard hotkey {action!r}")
+            return {"ok": True}
+        if name == "set_playstyle":
+            await set_playstyle(str(args["text"]), game=game)
+            return {"ok": True, "game": game}
+        if name in ("start_bot", "stop_bot"):
+            if pirate_mode(game):
+                raise ValueError(f"{name} is wizard101 only")
+            if name == "stop_bot":
+                _cancel_bot_task()
+                return {"ok": True, "game": game, "bot": False}
+            if not walker.clients:
+                raise ValueError(f"No hooked clients for {game!r}")
+            text = str(args["text"])
+            split = text.splitlines()
+            expert_mode = bool(split) and split[0].strip() == "###deimos_expertmode" and bool("\n".join(split[1:]).strip())
+            if expert_mode:
+                validated_vm = vm.VM(walker.clients)
+                try:
+                    validated_vm.load_from_text(text)
+                except Exception as e:
+                    raise ValueError(f"invalid expert mode script: {e}") from e
+                async def _mcp_bot():
+                    first = True
+                    while True:
+                        v = validated_vm if first else vm.VM(walker.clients)
+                        is_first = first
+                        first = False
+                        try:
+                            if not is_first:
+                                v.load_from_text(text)
+                            v.running = True
+                            while v.running:
+                                await v.step()
+                        except Exception as e:
+                            logger.exception(e)
+                        v.running = False
+                        if v.killed:
+                            break
+                        await asyncio.sleep(1)
+            else:
+                lines = [ln for ln in split if ln.strip()]
+                async def _mcp_bot():
+                    while True:
+                        for line in lines:
+                            await parse_command(walker.clients, line)
+                        await asyncio.sleep(1)
+            _replace_bot_task(_mcp_bot)
+            return {"ok": True, "game": game, "bot": True}
+        raise ValueError(f"unsupported MCP control: {name!r}")
+
+    from src.mcp_tools import GameTools as _MCPGameTools
+    from src.mcp_server import MCPServer as _MCPSERVER
+    _mcp_tools = _MCPGameTools(_mcp_clients, _mcp_control)
+    mcp_server = _MCPSERVER(_mcp_tools.tools, _mcp_tools.call, _mcp_notify)
 
     def selected_clients() -> list:
         """The hooked clients of the game Deimos is set to."""
@@ -1022,11 +1191,11 @@ async def main():
                 foreground_client, background_clients, mass_teleport=True, debug=True
             )
 
-    async def toggle_speed_hotkey():
+    async def toggle_speed_hotkey(*, game=None):
         global speed_task
         global gui_send_queue
 
-        if pirate_mode():
+        if pirate_mode(game):
             if not await toggle_pirate_task("speed", "Speedhack", pirate_speed_switching, "speed multiplier"):
                 await _restore_pirate_speeds()
             return
@@ -1079,11 +1248,11 @@ async def main():
             )
         # raise deimosgui.ToolClosedException
 
-    async def toggle_combat_hotkey(debug: bool = True):
+    async def toggle_combat_hotkey(debug: bool = True, *, game=None):
         global combat_task
         global gui_send_queue
 
-        if pirate_mode():
+        if pirate_mode(game):
             await toggle_pirate_task("combat", "Combat", pirate_combat, "auto combat")
             return
         for client in walker.clients:
@@ -1115,12 +1284,12 @@ async def main():
                     try_task_coro(combat_loop, walker.clients, True)
                 )
 
-    async def toggle_dialogue_hotkey():
+    async def toggle_dialogue_hotkey(*, game=None):
         global dialogue_task
         global gui_send_queue
         global side_quest_status
 
-        if pirate_mode():
+        if pirate_mode(game):
             await toggle_pirate_task("dialogue", "Dialogue", pirate_dialogue, "auto dialogue")
             return
         if not freecam_status:
@@ -1170,13 +1339,13 @@ async def main():
             )
         )
 
-    async def toggle_sigil_hotkey():
+    async def toggle_sigil_hotkey(*, game=None):
         global sigil_task
         global questing_status
         global questing_task
         global gui_send_queue
 
-        if pirate_mode():
+        if pirate_mode(game):
             if "questing" in pirate_tasks:
                 await toggle_pirate_task("questing", "Questing", pirate_questing, "auto questing")
             enabled = await toggle_pirate_task("sigil", "Sigil", pirate_sigil, "auto sigil")
@@ -1309,14 +1478,14 @@ async def main():
                     camera_pos, wait_on_inuse=True, purge_on_after_unuser_fixer=True
                 )
 
-    async def toggle_questing_hotkey():
+    async def toggle_questing_hotkey(*, game=None):
         global sigil_task
         global questing_task
         global questing_status
         global sigil_status
         global gui_send_queue
 
-        if pirate_mode():
+        if pirate_mode(game):
             if "sigil" in pirate_tasks:
                 await toggle_pirate_task("sigil", "Sigil", pirate_sigil, "auto sigil")
             enabled = await toggle_pirate_task("questing", "Questing", pirate_questing, "auto questing")
@@ -1402,10 +1571,10 @@ async def main():
                     try_task_coro(auto_pet_loop, walker.clients, True)
                 )
 
-    async def toggle_auto_potion_hotkey():
+    async def toggle_auto_potion_hotkey(*, game=None):
         global auto_potion_status
 
-        if pirate_mode():
+        if pirate_mode(game):
             await toggle_pirate_task("potions", "Auto Potion", pirate_auto_potion, "auto potion")
             return
 
@@ -2616,6 +2785,22 @@ async def main():
 
     pirate_playstyle_text = ""
 
+    async def set_playstyle(text, game=None):
+        nonlocal pirate_playstyle_text
+        if pirate_mode(game):
+            pirate_playstyle_text = str(text)
+            pirate_playstyle.assign(pirate_playstyle_text, pirate_clients)
+            return
+        if not walker.clients:
+            logger.info("This GUI option requires hooks to be active, skipping.")
+            return
+        combat_configs = delegate_combat_configs(str(text), len(walker.clients))
+        for i, client in enumerate(walker.clients):
+            client.combat_config = combat_configs.get(i, default_config)
+        if combat_task is not None and not combat_task.done():
+            await toggle_combat_hotkey(False, game=game)
+            await toggle_combat_hotkey(False, game=game)
+
     async def _match_pirate_account(nc) -> bool:
         """Tie a client to its vault account by the ID both games log in with."""
         try:
@@ -3378,6 +3563,11 @@ async def main():
                             asyncio.create_task(_check_for_updates(manual=True))
                         case deimosgui.GUICommandType.ApplyUpdate:
                             asyncio.create_task(_do_apply_update())
+                        case deimosgui.GUICommandType.MCPControl:
+                            if isinstance(com.data, int):
+                                await mcp_server.start(com.data)
+                            elif com.data is None:
+                                await mcp_server.stop()
                         case deimosgui.GUICommandType.SetGame:
                             game, unavailable = com.data
                             if game != selected_game:
@@ -4251,21 +4441,7 @@ async def main():
                                             )
                                         await asyncio.sleep(1)
 
-                            if bot_task is not None and not bot_task.cancelled():
-                                bot_task.cancel()
-                                logger.debug("Bot Killed")
-                                bot_task = None
-                            bot_task = asyncio.create_task(
-                                try_task_coro(run_bot, walker.clients, True)
-                            )
-                            bot_task.add_done_callback(
-                                lambda _t: gui_send_queue.put(
-                                    deimosgui.GUICommand(
-                                        deimosgui.GUICommandType.UpdateWindow,
-                                        ("BotStatus", "Disabled"),
-                                    )
-                                )
-                            )
+                            _replace_bot_task(run_bot)
                             gui_send_queue.put(
                                 deimosgui.GUICommand(
                                     deimosgui.GUICommandType.UpdateWindow,
@@ -4278,10 +4454,7 @@ async def main():
                                     "This GUI option requires hooks to be active, skipping."
                                 )
                                 continue
-                            if bot_task is not None and not bot_task.cancelled():
-                                bot_task.cancel()
-                                logger.debug("Bot Killed")
-                                bot_task = None
+                            _cancel_bot_task()
                         case deimosgui.GUICommandType.SearchBots:
                             if not walker.clients or not foreground_client:
                                 gui_send_queue.put(
@@ -4391,24 +4564,8 @@ async def main():
                                 )
                             )
                         case deimosgui.GUICommandType.SetPlaystyles:
-                            if pirate_mode():
-                                pirate_playstyle_text = str(com.data)
-                                pirate_playstyle.assign(pirate_playstyle_text, pirate_clients)
-                                continue
-                            if not walker.clients:
-                                logger.info(
-                                    "This GUI option requires hooks to be active, skipping."
-                                )
-                                continue
-                            combat_configs = delegate_combat_configs(
-                                str(com.data), len(walker.clients)
-                            )
-                            for i, client in enumerate(walker.clients):
-                                client.combat_config = combat_configs.get(
-                                    i, default_config
-                                )
-                            await toggle_combat_hotkey(False)
-                            await toggle_combat_hotkey(False)
+                            await set_playstyle(str(com.data))
+                            continue
                         case deimosgui.GUICommandType.SetScale:
                             if not selected_clients():
                                 logger.info(
@@ -5522,6 +5679,10 @@ async def main():
                 break
 
     finally:
+        try:
+            await mcp_server.stop()
+        except Exception:
+            pass
         for task in [*all_tasks.values(), *pirate_tasks.values()]:
             if task is not None and not task.cancelled():
                 task.cancel()

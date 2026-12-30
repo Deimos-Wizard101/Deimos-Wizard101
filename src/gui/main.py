@@ -39,6 +39,7 @@ from src.gui.tab_camera import build_camera_tab
 from src.gui.tab_dev_utils import build_dev_utils_tab
 from src.gui.tab_stats import build_stats_tab
 from src.gui.tab_actions import build_flythrough_tab, build_bot_tab, build_combat_tab
+from src.gui.tab_mcp import build_mcp_tab
 
 
 class GUIContext:
@@ -388,6 +389,9 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
     ctx.current_tab_name = tl('combat')
     combat_tab = build_combat_tab(ctx)
     tabs.addTab(combat_tab, tl('combat'))
+
+    ctx.current_tab_name = 'MCP'
+    tabs.addTab(build_mcp_tab(ctx), 'MCP')
 
     ctx.current_tab_name = ''
 
@@ -814,6 +818,14 @@ def manage_gui(send_queue: queue.Queue, recv_queue: queue.Queue, theme_dict, too
                         action_cb = registry.callbacks.get(com.data)
                         if action_cb and _action_available(com.data):
                             action_cb()
+
+                    case GUICommandType.MCPUpdate:
+                        cb = getattr(ctx, 'mcp_update_callback', None)
+                        if cb is not None:
+                            try:
+                                cb(com.data)
+                            except Exception:
+                                logger.exception("MCP update callback failed")
 
                     case GUICommandType.UpdateAccountList:
                         if com.data is not None:

@@ -45,7 +45,7 @@ def compute_styles(theme: dict, font: str = None, font_size: int = None) -> dict
         f"  background-color: transparent;"
         f"  color: {tc};"
         f"  border: none;"
-        f"  padding: 6px 14px;"
+        f"  padding: 6px 8px;"
         f"  margin: 0 2px;"
         f"  font-weight: normal;"
         f"}}"

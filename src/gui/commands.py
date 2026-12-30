@@ -104,6 +104,9 @@ class GUICommandType(Enum):
     ShowUpdatePrompt = auto()  # Backend -> GUI: data = {'version': str, 'notes_url': str}
     UpdateProgress = auto()    # Backend -> GUI: data = ('status'|'progress'|'error', value)
 
+    MCPControl = auto()  # GUI -> Backend: data = int port for Start, None for Stop
+    MCPUpdate = auto()   # Backend -> GUI: data = notify dict forwarded to ctx.mcp_update_callback
+
 
 class GUIKeys:
     toggle_speedhack = "togglespeedhack"
